@@ -32,10 +32,10 @@
 - 🏠 **Floor & Room Builder**: Start with 1-click presets (`Apartment`, `Suburban Home`, `Smart Office`) or create custom floors and rooms live without editing YAML.
 - 🎲 **Bulk Procedural Device Generator**: Generate *N* devices per template distributed **evenly** or **randomly** across rooms with context-aware names and optional deterministic seeds.
 - 📷 **Procedural Virtual Cameras**: Stylized room scenes rendered dynamically with Pillow (day/night skies, live timestamp & `LIVE`/`REC` HUD, and `motion`/`person`/`pet`/`package`/`vehicle` overlays) — zero bundled media assets, plus optional custom JPEG overrides in `.storage/ha_simulator_lab/media/`.
-- 🚶 **Dynamic Household Activity Simulator**: Simulates realistic room-to-room movement across your virtual motion sensors, lights, and camera detection overlays.
+- 🚶 **Dynamic Household Activity & Presence Engines**: Simulates room-to-room movement across motion sensors, lights, and camera overlays, plus coordinated **Battery Sleep** (`asleep`/`awake`) and **Mobile GPS Presence** (`away`/`home`) simulators synced to UniFi/ARP/ICMP when connected.
 - 🔁 **Live HA API Cloner**: Clone floors, areas, and devices from another Home Assistant instance using an SSRF-safe URL and ephemeral Long-Lived Access Token (never logged, stored, or returned), with domain filtering, dry-run preview, and anonymization.
-- 📂 **Registry & Protocol Snapshot File Importer**: Drag-and-drop HA `.storage/core.*_registry` JSONs, `states.json`, Simulator Lab profiles, and protocol snapshots (`snmp`, `unifi`, `mqtt`, `modbus`, `http_rest`, `mdns_ssdp`, `av_matrix`) with secret scrubbing and IP/MAC/SSID anonymization.
-- 🔌 **Pluggable Protocol Orchestrator (`simulators/`)**: Pure-Python dual-mode engine (`isolated_ipam` for Docker Compose or `port_multiplex` for HA OS add-on / local dev) with 5 open-standard packs enabled by default (`mqtt`, `http_rest`, `mdns_ssdp`, `modbus`, `snmp`) and 2 opt-in vendor packs off by default (`unifi`, `av_matrix`).
+- 📂 **Registry & Protocol Snapshot File Importer**: Drag-and-drop HA `.storage/core.*_registry` JSONs, `states.json`, Simulator Lab profiles, and protocol snapshots (`snmp`, `unifi`, `mqtt`, `modbus`, `http_rest`, `mdns_ssdp`, `av_matrix`) with secret scrubbing, IP/MAC/SSID anonymization, and 1-click **Load into Pack** injection.
+- 🔌 **Pluggable Protocol Orchestrator (`simulators/`)**: Pure-Python dual-mode engine (`isolated_ipam` for Docker Compose or `port_multiplex` for HA OS add-on / local dev) with 5 open-standard packs enabled by default (`mqtt`, `http_rest`, `mdns_ssdp`, `modbus`, `snmp`) and 2 opt-in vendor packs off by default (`unifi`, `av_matrix`), featuring cross-simulator event-bus coupling (SNMP port/PoE down → UniFi AP/mesh cascade → FDB/ARP purge → ICMP detach), `PingResponderManager`, Smart IPAM preview, 4 background chaos engines (**Auto-Roam**, **Auto-Outage**, **Telemetry Drift**, **Port Error/Flap Stress**), and 7 1-click multi-simulator scenarios.
 - 📤 **Portable JSON Profiles**: Export, copy, download, share, and re-import entire virtual homes (merge or replace) with a single click.
 - 🧰 **CLI Export & Privacy Guardrails**: Includes stdlib-only `tools/export_ha_bundle.py`, CI scanner `tools/check_privacy_leaks.py`, and `tools/bootstrap_oci_vm.sh`.
 - 🔒 **HACS-Compliant Privacy & Security**: Admin-gated WebSocket API and services, SSRF-safe URL validation, zero raw user YAML writes, and strict HACS conformance enforcement.
@@ -132,6 +132,10 @@ type: custom:ha-simulator-lab-card
 
 <p align="center">
   <img width="900" alt="HA Simulator Lab Protocol Packs tab connected to orchestrator" src="docs/images/studio-protocol-packs.png" />
+</p>
+
+<p align="center">
+  <img width="900" alt="HA Simulator Lab interactive SNMP, UniFi, and AV Matrix endpoint controls" src="docs/images/studio-protocol-controls.png" />
 </p>
 
 See the **[Studio UI & Lovelace Card Wiki Guide](https://github.com/OtisPresley/ha-simulator-lab/wiki/Lovelace-Card)** for keyboard shortcuts, camera previews, and drag-and-drop importing.

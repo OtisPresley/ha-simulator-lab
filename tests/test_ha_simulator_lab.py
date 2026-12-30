@@ -274,8 +274,247 @@ def test_frontend_card_js_valid_and_no_inline_handlers() -> None:
     assert not re.findall(r"\bon(?:click|change|input|error|load)\s*=", src, re.I)
 
     ctx = quickjs.Context()
-    ctx.eval("class HTMLElement {}; const customElements = { get: () => false, define: () => {} }; const window = {};")
+    ctx.eval(
+        """
+        const _defs = {};
+        class HTMLElement {
+            attachShadow() {
+                this.shadowRoot = {
+                    innerHTML: '',
+                    addEventListener() {},
+                    querySelector() { return null; },
+                };
+                return this.shadowRoot;
+            }
+        }
+        const customElements = {
+            get: (k) => _defs[k] || null,
+            define: (k, v) => { _defs[k] = v; },
+        };
+        const window = {};
+        """
+    )
     ctx.module(src)
+    mock_data = {
+        "floors": [{"floor_id": "f1", "name": "Main Floor"}],
+        "areas": [{"area_id": "a1", "name": "Living Room"}],
+        "devices": [
+            {
+                "id": "d1",
+                "name": "Lamp",
+                "platform": "light",
+                "area_id": "a1",
+                "state": {"is_on": True, "brightness": 180},
+            }
+        ],
+        "templates": {"light": {"label": "Dimmable Light", "platform": "light"}},
+        "presets": {"apartment": {"label": "1BR Apartment"}},
+        "camera_scenes": ["normal", "person"],
+        "household_sim": {"enabled": False, "step_count": 2, "interval_seconds": 45},
+        "battery_sleep": {
+            "enabled": False,
+            "sleeping_count": 1,
+            "cycle_count": 2,
+            "interval_seconds": 120,
+            "devices": [
+                {"mac": "02:00:00:00:02:04", "name": "Lab Door Lock", "battery_pct": 92, "asleep": True}
+            ],
+        },
+        "mobile_presence": {
+            "enabled": False,
+            "away_count": 0,
+            "cycle_count": 1,
+            "interval_seconds": 180,
+            "devices": [
+                {
+                    "mac": "02:00:00:00:02:02",
+                    "name": "Lab Phone",
+                    "network_type": "wifi",
+                    "wifi_connection": "LabWiFi",
+                    "away": False,
+                }
+            ],
+        },
+        "orchestrator_url": "http://127.0.0.1:8099",
+        "snapshots": [
+            {
+                "id": "s1",
+                "name": "Core Switch Dump",
+                "protocol": "snmp",
+                "source_filename": "sw.snmprec",
+                "item_count": 12,
+                "anonymized": True,
+            }
+        ],
+        "cloneable_domains": ["light", "switch"],
+    }
+    mock_orch = {
+        "connected": True,
+        "orchestrator_url": "http://127.0.0.1:8099",
+        "network_mode": "port_multiplex",
+        "ping_responder": {"enabled": True, "active_count": 9},
+        "ipam": {"allocated_count": 12, "next_available_ips": {"snmp": "172.29.0.100"}},
+        "scenarios": [
+            {
+                "id": "poe_cut_main_ap",
+                "name": "Cut Main AP PoE",
+                "description": "Drops AP",
+                "category": "network_fault",
+            }
+        ],
+        "auto_roam": {"enabled": False, "roam_count": 0, "interval_minutes": 60},
+        "auto_outage": {"enabled": False, "scope": "clients", "cycle_count": 0, "active_outages": []},
+        "telemetry_sim": {"enabled": False, "interval_seconds": 30, "ticks": 0},
+        "port_stress": {"enabled": False, "mode": "errors", "if_index": 3, "error_burst": 25, "ticks": 0},
+        "recent_events": [{"kind": "snmp_port_cascade", "if_index": 1, "effective_up": False}],
+        "packs": [
+            {
+                "pack_id": "snmp",
+                "display_name": "SNMP",
+                "category": "open_standard",
+                "running": True,
+                "device_count": 1,
+                "templates": {"managed_switch_8p": {"label": "8-Port"}},
+            },
+            {
+                "pack_id": "unifi",
+                "display_name": "UniFi",
+                "category": "vendor_opt_in",
+                "running": True,
+                "device_count": 1,
+                "templates": {"unifi_controller": {"label": "Controller"}},
+            },
+        ],
+        "devices": [
+            {
+                "device_id": "snmp_1",
+                "pack_id": "snmp",
+                "template_id": "managed_switch_24p",
+                "name": "Core Switch",
+                "protocol": "snmp",
+                "host": "127.0.0.1",
+                "port": 11610,
+                "online": True,
+                "state": {
+                    "cpu_pct": 22.5,
+                    "temp_c": 40,
+                    "poe_used_w": 16,
+                    "poe_budget_w": 370,
+                    "oid_count": 250,
+                    "v3_enabled": True,
+                    "ports": [
+                        {
+                            "if_index": 1,
+                            "name": "Gi1/0/1",
+                            "admin_up": True,
+                            "oper_up": True,
+                            "poe_supported": True,
+                            "poe_enabled": True,
+                            "poe_mw": 4200,
+                            "in_errors": 0,
+                        }
+                    ],
+                },
+            },
+            {
+                "device_id": "av_1",
+                "pack_id": "av_matrix",
+                "template_id": "c4_8zone_amp",
+                "name": "Lab C4 Amp",
+                "protocol": "udp",
+                "host": "127.0.0.1",
+                "port": 18750,
+                "online": True,
+                "state": {
+                    "protocol_family": "control4",
+                    "model": "C4-16AMP3-B",
+                    "zone_count": 8,
+                    "active_zones": 1,
+                    "power_save": False,
+                    "zones": {
+                        "1": {"name": "Zone 1", "power": "on", "source": 1, "volume_pct": 40, "muted": False}
+                    },
+                },
+            },
+            {
+                "device_id": "unifi_1",
+                "pack_id": "unifi",
+                "template_id": "unifi_controller",
+                "name": "Lab UniFi",
+                "protocol": "http",
+                "host": "127.0.0.1",
+                "port": 18443,
+                "online": True,
+                "state": {
+                    "ap_count": 2,
+                    "ap_online_count": 2,
+                    "client_count": 1,
+                    "client_online_count": 1,
+                    "tls_enabled": True,
+                    "https_port": 18444,
+                    "devices": [
+                        {
+                            "mac": "02:00:00:00:01:01",
+                            "name": "Lab AP Main",
+                            "model": "U6PRO",
+                            "ip": "10.250.1.10",
+                            "state": 1,
+                            "uplink": {"type": "wire"},
+                        },
+                        {
+                            "mac": "02:00:00:00:01:03",
+                            "name": "Lab AP Garage",
+                            "model": "U6MESH",
+                            "ip": "10.250.1.12",
+                            "state": 1,
+                            "uplink": {"type": "wireless"},
+                        },
+                    ],
+                    "clients": [
+                        {
+                            "mac": "02:00:00:00:02:01",
+                            "name": "Lab Laptop",
+                            "ip": "10.250.1.50",
+                            "ap_mac": "02:00:00:00:01:01",
+                            "is_wired": False,
+                            "online": True,
+                        }
+                    ],
+                },
+            },
+        ],
+    }
+    # Render all 5 tabs with full orchestrator/presence/snapshot fixtures
+    checks = ctx.eval(
+        f"""
+        (() => {{
+            const Panel = customElements.get('ha-simulator-lab-panel');
+            const el = new Panel();
+            el._data = {json.dumps(mock_data)};
+            el._orch = {json.dumps(mock_orch)};
+            const outputs = {{}};
+            for (const tab of ['builder', 'devices', 'import', 'packs', 'profiles']) {{
+                el._activeTab = tab;
+                el._render();
+                outputs[tab] = el.shadowRoot.innerHTML;
+            }}
+            return JSON.stringify({{
+                bat: outputs.builder.includes('bat-device-toggle'),
+                mob: outputs.builder.includes('mob-device-toggle'),
+                loadSnap: outputs.import.includes('Load into Pack'),
+                scenario: outputs.packs.includes('poe_cut_main_ap'),
+                snmpPoe: outputs.packs.includes('snmp-port-poe'),
+                avZone: outputs.packs.includes('av-zone-power'),
+                unifiRoam: outputs.packs.includes('unifi-client-roam'),
+                ipamPrev: outputs.packs.includes('orch-ipam-preview'),
+                devicesOk: outputs.devices.includes('Lamp'),
+                profilesOk: outputs.profiles.includes('Export Portable Profile'),
+            }});
+        }})()
+        """
+    )
+    parsed = json.loads(checks)
+    assert all(parsed.values()), f"Frontend render checks failed: {parsed}"
 
 
 @pytest.mark.asyncio

@@ -78,6 +78,13 @@ class HaSimulatorLabStudio extends HTMLElement {
     this._orch = null;
     this._orchLoading = false;
     this._packSpawn = { pack_id: "", template_id: "", name: "" };
+    this._ipamForm = { pack_id: "snmp", vlan: 10, is_guest: false };
+    this._ipamPreview = null;
+    this._expandedSnmpPorts = new Set();
+    this._expandedAvZones = new Set();
+    this._snapshotTargetPack = {};
+    this._scenarioBusy = "";
+    this._stressForm = null;
     this._eventsBound = false;
   }
 
@@ -221,6 +228,42 @@ class HaSimulatorLabStudio extends HTMLElement {
       if (action === "hh-step") {
         this._camRev += 1;
         await this._ws("update_household_sim", { step_now: true });
+        await this._loadState(true);
+        return;
+      }
+      if (action === "bat-toggle") {
+        const nextEnabled = btn.getAttribute("data-next-enabled") === "true";
+        await this._ws("update_battery_sleep", { enabled: nextEnabled });
+        await this._loadState(true);
+        return;
+      }
+      if (action === "bat-step") {
+        await this._ws("update_battery_sleep", { step_now: true });
+        await this._loadState(true);
+        return;
+      }
+      if (action === "bat-device-toggle") {
+        const mac = btn.getAttribute("data-mac") || "";
+        const asleep = btn.getAttribute("data-next-asleep") === "true";
+        await this._ws("update_battery_sleep", { mac, asleep });
+        await this._loadState(true);
+        return;
+      }
+      if (action === "mob-toggle") {
+        const nextEnabled = btn.getAttribute("data-next-enabled") === "true";
+        await this._ws("update_mobile_presence", { enabled: nextEnabled });
+        await this._loadState(true);
+        return;
+      }
+      if (action === "mob-step") {
+        await this._ws("update_mobile_presence", { step_now: true });
+        await this._loadState(true);
+        return;
+      }
+      if (action === "mob-device-toggle") {
+        const mac = btn.getAttribute("data-mac") || "";
+        const away = btn.getAttribute("data-next-away") === "true";
+        await this._ws("update_mobile_presence", { mac, away });
         await this._loadState(true);
         return;
       }
@@ -467,8 +510,126 @@ class HaSimulatorLabStudio extends HTMLElement {
         await this._loadState(true);
         return;
       }
+      if (action === "load-snapshot") {
+        const snapId = btn.getAttribute("data-snapshot-id") || "";
+        if (!snapId) return;
+        const sel = this.shadowRoot.querySelector(`select[data-snap-pack="${CSS.escape(snapId)}"]`);
+        const packId = sel?.value || this._snapshotTargetPack[snapId] || "snmp";
+        const res = await this._ws("orchestrator_action", {
+          action: "load_snapshot",
+          pack_id: packId,
+          payload: { snapshot_id: snapId },
+        });
+        this._showToast(`Loaded ${num(res?.loaded_items)} item(s) into ${packId}`, "success");
+        await this._loadOrchestrator();
+        return;
+      }
       if (action === "orch-refresh") {
         await this._loadOrchestrator();
+        return;
+      }
+      if (action === "orch-reconcile") {
+        await this._ws("orchestrator_action", { action: "reconcile" });
+        this._showToast("Topology & ICMP responder reconciled", "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "orch-run-scenario") {
+        const scId = btn.getAttribute("data-scenario-id") || "";
+        if (!scId) return;
+        this._scenarioBusy = scId;
+        this._render();
+        try {
+          await this._ws("orchestrator_action", {
+            action: "run_scenario",
+            payload: { scenario_id: scId },
+          });
+          this._showToast(`Executed scenario: ${scId}`, "success");
+          await this._loadOrchestrator();
+        } finally {
+          this._scenarioBusy = "";
+          this._render();
+        }
+        return;
+      }
+      if (action === "chaos-roam-toggle") {
+        const enabled = btn.getAttribute("data-next-enabled") === "true";
+        await this._ws("orchestrator_action", { action: "auto_roam", payload: { enabled } });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-roam-trigger") {
+        const res = await this._ws("orchestrator_action", {
+          action: "auto_roam_trigger",
+          payload: { count: 1 },
+        });
+        this._showToast(`Roamed ${num(res?.roamed?.length)} client(s)`, "info");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-outage-toggle") {
+        const enabled = btn.getAttribute("data-next-enabled") === "true";
+        await this._ws("orchestrator_action", { action: "auto_outage", payload: { enabled } });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-outage-trigger") {
+        const res = await this._ws("orchestrator_action", {
+          action: "auto_outage_trigger",
+          payload: { count: 1 },
+        });
+        this._showToast(`Rotated outage (${num(res?.outaged?.length)} offline)`, "warn");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-tel-toggle") {
+        const enabled = btn.getAttribute("data-next-enabled") === "true";
+        await this._ws("orchestrator_action", { action: "telemetry_sim", payload: { enabled } });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-tel-trigger") {
+        const res = await this._ws("orchestrator_action", { action: "telemetry_sim_trigger" });
+        this._showToast(`Telemetry drift ticked (${num(res?.updated?.length)} devices)`, "info");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-stress-toggle") {
+        const enabled = btn.getAttribute("data-next-enabled") === "true";
+        const cfg = this._stressForm || {};
+        await this._ws("orchestrator_action", {
+          action: "port_stress",
+          payload: {
+            enabled,
+            mode: cfg.mode || "errors",
+            if_index: Math.max(1, num(cfg.if_index, 3)),
+            error_burst: Math.max(1, num(cfg.error_burst, 25)),
+          },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-stress-trigger") {
+        await this._ws("orchestrator_action", {
+          action: "port_stress_trigger",
+          payload: { down_window: 1.5 },
+        });
+        this._showToast("Port stress pulse executed", "warn");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "orch-ipam-preview") {
+        const res = await this._ws("orchestrator_action", {
+          action: "ipam_preview",
+          payload: {
+            pack_id: this._ipamForm.pack_id,
+            vlan: num(this._ipamForm.vlan, 10),
+            is_guest: num(this._ipamForm.vlan, 10) === 20,
+          },
+        });
+        this._ipamPreview = res;
+        this._showToast(`Previewed allocation for ${this._ipamForm.pack_id}`, "info");
+        this._render();
         return;
       }
       if (action === "orch-toggle-pack") {
@@ -496,6 +657,127 @@ class HaSimulatorLabStudio extends HTMLElement {
         });
         if (nameEl) nameEl.value = "";
         this._showToast(`Spawned simulated ${packId} device`, "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "orch-dev-online") {
+        const orchDevId = btn.getAttribute("data-device-id") || "";
+        const online = btn.getAttribute("data-next-online") === "true";
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: orchDevId,
+          payload: { online },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "orch-dev-reset") {
+        const orchDevId = btn.getAttribute("data-device-id") || "";
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: orchDevId,
+          payload: { reset: true },
+        });
+        this._showToast("Device reset to initial state", "info");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "toggle-snmp-ports") {
+        if (this._expandedSnmpPorts.has(devId)) this._expandedSnmpPorts.delete(devId);
+        else this._expandedSnmpPorts.add(devId);
+        this._render();
+        return;
+      }
+      if (action === "snmp-port-admin") {
+        const ifIdx = num(btn.getAttribute("data-if-index"), 1);
+        const adminUp = btn.getAttribute("data-next-val") === "true";
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { port: { if_index: ifIdx, admin_up: adminUp } },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "snmp-port-poe") {
+        const ifIdx = num(btn.getAttribute("data-if-index"), 1);
+        const poeEnabled = btn.getAttribute("data-next-val") === "true";
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { port: { if_index: ifIdx, poe_enabled: poeEnabled } },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "snmp-port-errors") {
+        const ifIdx = num(btn.getAttribute("data-if-index"), 1);
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { port: { if_index: ifIdx, inject_errors: 25 } },
+        });
+        this._showToast(`Injected +25 errors on port ${ifIdx}`, "warn");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "toggle-av-zones") {
+        if (this._expandedAvZones.has(devId)) this._expandedAvZones.delete(devId);
+        else this._expandedAvZones.add(devId);
+        this._render();
+        return;
+      }
+      if (action === "av-power-save") {
+        const powerSave = btn.getAttribute("data-next-val") === "true";
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { power_save: powerSave },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "av-zone-power") {
+        const ch = num(btn.getAttribute("data-channel"), 1);
+        const pwr = btn.getAttribute("data-next-val") === "true";
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { zone: { channel: ch, power: pwr ? "on" : "off" } },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "av-zone-mute") {
+        const ch = num(btn.getAttribute("data-channel"), 1);
+        const muted = btn.getAttribute("data-next-val") === "true";
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { zone: { channel: ch, muted } },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "unifi-ap-toggle") {
+        const mac = btn.getAttribute("data-mac") || "";
+        const online = btn.getAttribute("data-next-online") === "true";
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { ap_state: { mac, online } },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "unifi-client-toggle") {
+        const mac = btn.getAttribute("data-mac") || "";
+        const online = btn.getAttribute("data-next-online") === "true";
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { client_state: { mac, online } },
+        });
         await this._loadOrchestrator();
         return;
       }
@@ -564,6 +846,118 @@ class HaSimulatorLabStudio extends HTMLElement {
       if (action === "hh-interval") {
         await this._ws("update_household_sim", { interval_seconds: num(el.value, 45) });
         await this._loadState(true);
+        return;
+      }
+      if (action === "bat-interval") {
+        await this._ws("update_battery_sleep", { interval_seconds: num(el.value, 120) });
+        await this._loadState(true);
+        return;
+      }
+      if (action === "mob-interval") {
+        await this._ws("update_mobile_presence", { interval_seconds: num(el.value, 180) });
+        await this._loadState(true);
+        return;
+      }
+      if (action === "snap-pack-select") {
+        const snapId = el.getAttribute("data-snap-pack") || "";
+        if (snapId) this._snapshotTargetPack[snapId] = el.value;
+        return;
+      }
+      if (action === "chaos-roam-interval") {
+        await this._ws("orchestrator_action", {
+          action: "auto_roam",
+          payload: { interval_minutes: num(el.value, 60) },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-outage-scope") {
+        await this._ws("orchestrator_action", {
+          action: "auto_outage",
+          payload: { scope: el.value },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-tel-interval") {
+        await this._ws("orchestrator_action", {
+          action: "telemetry_sim",
+          payload: { interval_seconds: num(el.value, 30) },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-stress-mode") {
+        this._stressForm = { ...(this._stressForm || {}), mode: el.value };
+        await this._ws("orchestrator_action", {
+          action: "port_stress",
+          payload: { mode: el.value },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-stress-port") {
+        const portVal = Math.max(1, Math.min(256, Math.floor(num(el.value, 3))));
+        this._stressForm = { ...(this._stressForm || {}), if_index: portVal };
+        await this._ws("orchestrator_action", {
+          action: "port_stress",
+          payload: { if_index: portVal },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "chaos-stress-burst") {
+        const burstVal = Math.max(1, Math.min(5000, Math.floor(num(el.value, 25))));
+        this._stressForm = { ...(this._stressForm || {}), error_burst: burstVal };
+        await this._ws("orchestrator_action", {
+          action: "port_stress",
+          payload: { error_burst: burstVal },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "ipam-pack") {
+        this._ipamForm.pack_id = el.value;
+        return;
+      }
+      if (action === "ipam-vlan") {
+        const vlan = num(el.value, 10);
+        this._ipamForm.vlan = vlan;
+        this._ipamForm.is_guest = vlan === 20;
+        return;
+      }
+      if (action === "av-zone-source") {
+        const ch = num(el.getAttribute("data-channel"), 1);
+        const src = Math.max(0, Math.floor(num(el.value, 0)));
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { zone: { channel: ch, source: src } },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "av-zone-vol") {
+        const ch = num(el.getAttribute("data-channel"), 1);
+        const vol = Math.max(0, Math.min(100, Math.floor(num(el.value, 25))));
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { zone: { channel: ch, volume_pct: vol } },
+        });
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "unifi-client-roam") {
+        const mac = el.getAttribute("data-mac") || "";
+        const apMac = el.value;
+        await this._ws("orchestrator_action", {
+          action: "update_device",
+          device_id: devId,
+          payload: { roam: { mac, ap_mac: apMac } },
+        });
+        this._showToast(`Roamed client ${mac} -> ${apMac}`, "info");
+        await this._loadOrchestrator();
         return;
       }
       if (action === "clone-anonymize") {
@@ -713,6 +1107,89 @@ class HaSimulatorLabStudio extends HTMLElement {
     const areas = this._data?.areas || [];
     const templates = this._data?.templates || {};
     const hh = this._data?.household_sim || {};
+    const bat = this._data?.battery_sleep || null;
+    const mob = this._data?.mobile_presence || null;
+
+    const presenceSection =
+      bat || mob
+        ? `
+      <div class="grid-two" style="margin-top:16px">
+        ${
+          bat
+            ? `<div class="panel">
+                <h3>Battery Sleep Simulator</h3>
+                <p class="muted">Cycles battery-powered Wi-Fi devices between <code>asleep</code> and <code>awake</code> (synced to UniFi/ARP/ICMP when connected).</p>
+                <div class="status-line">
+                  <span class="badge ${bat.enabled ? "ok" : ""}">${bat.enabled ? "RUNNING" : "PAUSED"}</span>
+                  <span>Sleeping: <strong>${num(bat.sleeping_count)}</strong></span>
+                  <span>Cycles: <strong>${num(bat.cycle_count)}</strong></span>
+                </div>
+                <div class="muted" style="margin:6px 0 10px">${escapeHtml(bat.last_action || "All battery devices awake")}</div>
+                <div class="btn-row">
+                  <button class="btn sm ${bat.enabled ? "warn" : "ok"}" data-action="bat-toggle" data-next-enabled="${bat.enabled ? "false" : "true"}">${bat.enabled ? "Pause" : "Start"}</button>
+                  <button class="btn sm" data-action="bat-step">Step Now</button>
+                  <select data-action="bat-interval">
+                    ${[60, 120, 300]
+                      .map(
+                        (s) =>
+                          `<option value="${s}" ${num(bat.interval_seconds, 120) === s ? "selected" : ""}>Every ${s}s</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>
+                <div class="sub-list">
+                  ${(bat.devices || [])
+                    .map(
+                      (dev) => `
+                        <div class="unifi-row">
+                          <div><strong>${escapeHtml(dev.name)}</strong> <span class="muted">${num(dev.battery_pct)}%</span></div>
+                          <button class="btn sm ${dev.asleep ? "warn" : "ok"}" data-action="bat-device-toggle" data-mac="${escapeHtml(dev.mac)}" data-next-asleep="${dev.asleep ? "false" : "true"}">${dev.asleep ? "Asleep" : "Awake"}</button>
+                        </div>`
+                    )
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
+        ${
+          mob
+            ? `<div class="panel">
+                <h3>Mobile GPS Presence</h3>
+                <p class="muted">Simulates mobile devices leaving to <code>away</code> (cellular / GPS <code>not_home</code>) and returning <code>home</code>.</p>
+                <div class="status-line">
+                  <span class="badge ${mob.enabled ? "ok" : ""}">${mob.enabled ? "RUNNING" : "PAUSED"}</span>
+                  <span>Away: <strong>${num(mob.away_count)}</strong></span>
+                  <span>Cycles: <strong>${num(mob.cycle_count)}</strong></span>
+                </div>
+                <div class="muted" style="margin:6px 0 10px">${escapeHtml(mob.last_action || "All mobile devices Home")}</div>
+                <div class="btn-row">
+                  <button class="btn sm ${mob.enabled ? "warn" : "ok"}" data-action="mob-toggle" data-next-enabled="${mob.enabled ? "false" : "true"}">${mob.enabled ? "Pause" : "Start"}</button>
+                  <button class="btn sm" data-action="mob-step">Step Now</button>
+                  <select data-action="mob-interval">
+                    ${[60, 180, 300]
+                      .map(
+                        (s) =>
+                          `<option value="${s}" ${num(mob.interval_seconds, 180) === s ? "selected" : ""}>Every ${s}s</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>
+                <div class="sub-list">
+                  ${(mob.devices || [])
+                    .map(
+                      (dev) => `
+                        <div class="unifi-row">
+                          <div><strong>${escapeHtml(dev.name)}</strong> <span class="muted">${escapeHtml(dev.network_type || "wifi")} • ${escapeHtml(dev.wifi_connection || "")}</span></div>
+                          <button class="btn sm ${dev.away ? "warn" : "ok"}" data-action="mob-device-toggle" data-mac="${escapeHtml(dev.mac)}" data-next-away="${dev.away ? "false" : "true"}">${dev.away ? "Away" : "Home"}</button>
+                        </div>`
+                    )
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
+      </div>`
+        : "";
 
     return `
       <div class="grid-two">
@@ -771,6 +1248,8 @@ class HaSimulatorLabStudio extends HTMLElement {
           </div>
         </div>
       </div>
+
+      ${presenceSection}
 
       <div class="panel" style="margin-top:16px">
         <h3>Bulk Procedural Device Generator</h3>
@@ -1071,8 +1550,13 @@ class HaSimulatorLabStudio extends HTMLElement {
             ? `<div class="empty-box" style="margin-top:8px">No protocol snapshots imported yet.</div>`
             : `<div class="device-grid" style="margin-top:10px">
                 ${snapshots
-                  .map(
-                    (s) => `
+                  .map((s) => {
+                    const packOptions = ["snmp", "unifi", "av_matrix", "mqtt", "http_rest", "modbus", "mdns_ssdp"];
+                    const defaultPack =
+                      this._snapshotTargetPack[s.id] ||
+                      (packOptions.includes(s.protocol) ? s.protocol : "snmp");
+                    const hasOrch = Boolean(this._data?.orchestrator_url);
+                    return `
                       <div class="dev-card">
                         <div class="dev-head">
                           <strong>${escapeHtml(s.name)}</strong>
@@ -1083,11 +1567,20 @@ class HaSimulatorLabStudio extends HTMLElement {
                           <span>${num(s.item_count)} items</span>
                           ${s.anonymized ? `<span class="badge">anonymized</span>` : ""}
                         </div>
-                        <div class="btn-row" style="margin-top:10px">
+                        <div class="inline-form">
+                          <select data-action="snap-pack-select" data-snap-pack="${escapeHtml(s.id)}">
+                            ${packOptions
+                              .map(
+                                (pid) =>
+                                  `<option value="${escapeHtml(pid)}" ${defaultPack === pid ? "selected" : ""}>${escapeHtml(pid)}</option>`
+                              )
+                              .join("")}
+                          </select>
+                          <button class="btn sm primary" data-action="load-snapshot" data-snapshot-id="${escapeHtml(s.id)}" ${hasOrch ? "" : 'disabled title="Connect an Orchestrator URL in options to load snapshots into live packs"'}>Load into Pack</button>
                           <button class="btn sm danger" data-action="remove-snapshot" data-snapshot-id="${escapeHtml(s.id)}">Delete</button>
                         </div>
-                      </div>`
-                  )
+                      </div>`;
+                  })
                   .join("")}
               </div>`
         }
@@ -1100,6 +1593,13 @@ class HaSimulatorLabStudio extends HTMLElement {
     this._render();
     try {
       this._orch = await this._ws("orchestrator_status");
+      if (this._orch?.port_stress && !this._stressForm) {
+        this._stressForm = {
+          mode: this._orch.port_stress.mode || "errors",
+          if_index: num(this._orch.port_stress.if_index, 3),
+          error_burst: num(this._orch.port_stress.error_burst, 25),
+        };
+      }
     } catch (err) {
       this._orch = { connected: false, standalone: false, error: err?.message || String(err) };
     } finally {
@@ -1132,6 +1632,20 @@ class HaSimulatorLabStudio extends HTMLElement {
 
     const packs = Array.isArray(orch.packs) ? orch.packs : [];
     const devices = Array.isArray(orch.devices) ? orch.devices : [];
+    const scenarios = Array.isArray(orch.scenarios) ? orch.scenarios : [];
+    const roam = orch.auto_roam || { enabled: false, interval_minutes: 60, roam_count: 0 };
+    const outage = orch.auto_outage || { enabled: false, scope: "clients", cycle_count: 0, active_outages: [] };
+    const tel = orch.telemetry_sim || { enabled: false, interval_seconds: 30, ticks: 0 };
+    const stress = orch.port_stress || { enabled: false, mode: "errors", if_index: 3, error_burst: 25, ticks: 0 };
+    const sForm = this._stressForm || {
+      mode: stress.mode || "errors",
+      if_index: num(stress.if_index, 3),
+      error_burst: num(stress.error_burst, 25),
+    };
+    const ping = orch.ping_responder || { enabled: false, active_count: 0 };
+    const ipam = orch.ipam || { allocated_count: 0, next_available_ips: {} };
+    const recentEvents = Array.isArray(orch.recent_events) ? orch.recent_events : [];
+
     const renderPackCard = (p) => {
       const tmplEntries = Object.entries(p.templates || {});
       return `
@@ -1163,16 +1677,350 @@ class HaSimulatorLabStudio extends HTMLElement {
       `;
     };
 
+    const renderEndpointCard = (d) => {
+      const st = d.state || {};
+      const canReset = ["snmp", "unifi", "av_matrix"].includes(d.pack_id);
+      let extraHtml = "";
+
+      if (d.pack_id === "snmp") {
+        const ports = Array.isArray(st.ports) ? st.ports : [];
+        const expanded = this._expandedSnmpPorts.has(d.device_id);
+        const visiblePorts = expanded ? ports : ports.slice(0, 8);
+        extraHtml = `
+          <div class="pill-list">
+            <span class="pill">CPU ${num(st.cpu_pct).toFixed(1)}%</span>
+            <span class="pill">Temp ${num(st.temp_c)}°C</span>
+            ${num(st.poe_budget_w) > 0 ? `<span class="pill">PoE ${num(st.poe_used_w)}/${num(st.poe_budget_w)}W</span>` : ""}
+            <span class="pill">${num(st.oid_count)} OIDs</span>
+            ${st.v3_enabled ? `<span class="badge ok">SNMPv3</span>` : ""}
+          </div>
+          ${
+            ports.length
+              ? `<div class="sub-section">
+                  <div class="sub-head">
+                    <span>Ports (${ports.length})</span>
+                    ${ports.length > 8 ? `<button class="btn sm" data-action="toggle-snmp-ports" data-device-id="${escapeHtml(d.device_id)}">${expanded ? "Collapse" : `Show all ${ports.length}`}</button>` : ""}
+                  </div>
+                  <div class="port-grid">
+                    ${visiblePorts
+                      .map(
+                        (pt) => `
+                          <div class="port-row">
+                            <div class="port-label">
+                              <span class="dot ${pt.oper_up ? "up" : "down"}"></span>
+                              <strong>${escapeHtml(pt.name || `P${num(pt.if_index)}`)}</strong>
+                              ${num(pt.in_errors) > 0 ? `<span class="badge err">${num(pt.in_errors)} err</span>` : ""}
+                            </div>
+                            <div class="btn-row">
+                              <button class="btn sm ${pt.admin_up ? "ok" : "warn"}" data-action="snmp-port-admin" data-device-id="${escapeHtml(d.device_id)}" data-if-index="${num(pt.if_index)}" data-next-val="${pt.admin_up ? "false" : "true"}">${pt.admin_up ? "Link Up" : "Link Down"}</button>
+                              ${pt.poe_supported ? `<button class="btn sm ${pt.poe_enabled ? "ok" : ""}" data-action="snmp-port-poe" data-device-id="${escapeHtml(d.device_id)}" data-if-index="${num(pt.if_index)}" data-next-val="${pt.poe_enabled ? "false" : "true"}">PoE ${pt.poe_enabled ? `${(num(pt.poe_mw) / 1000).toFixed(1)}W` : "Off"}</button>` : ""}
+                              <button class="btn sm" data-action="snmp-port-errors" data-device-id="${escapeHtml(d.device_id)}" data-if-index="${num(pt.if_index)}">+25 Err</button>
+                            </div>
+                          </div>`
+                      )
+                      .join("")}
+                  </div>
+                </div>`
+              : ""
+          }
+        `;
+      } else if (d.pack_id === "av_matrix") {
+        const zonesObj = st.zones && typeof st.zones === "object" ? st.zones : {};
+        const zoneEntries = Object.entries(zonesObj).sort((a, b) => num(a[0]) - num(b[0]));
+        const expanded = this._expandedAvZones.has(d.device_id);
+        const visibleZones = expanded ? zoneEntries : zoneEntries.slice(0, 4);
+        const maxSrc = Math.max(1, num(st.zone_count, zoneEntries.length));
+        extraHtml = `
+          <div class="pill-list">
+            <span class="badge">${escapeHtml(st.protocol_family || "av")}</span>
+            <span class="pill">${escapeHtml(st.model || d.template_id)}</span>
+            <span class="pill">${num(st.active_zones)}/${num(st.zone_count, zoneEntries.length)} active</span>
+            <button class="btn sm ${st.power_save ? "warn" : ""}" data-action="av-power-save" data-device-id="${escapeHtml(d.device_id)}" data-next-val="${st.power_save ? "false" : "true"}">${st.power_save ? "Standby" : "Awake"}</button>
+          </div>
+          ${
+            zoneEntries.length
+              ? `<div class="sub-section">
+                  <div class="sub-head">
+                    <span>Zones (${zoneEntries.length})</span>
+                    ${zoneEntries.length > 4 ? `<button class="btn sm" data-action="toggle-av-zones" data-device-id="${escapeHtml(d.device_id)}">${expanded ? "Collapse" : `Show all ${zoneEntries.length}`}</button>` : ""}
+                  </div>
+                  <div class="sub-list">
+                    ${visibleZones
+                      .map(([chKey, z]) => {
+                        const isOn = z.power === "on";
+                        return `
+                          <div class="zone-row">
+                            <span class="zone-name"><strong>${escapeHtml(z.name || `Zone ${chKey}`)}</strong></span>
+                            <button class="btn sm ${isOn ? "ok" : ""}" data-action="av-zone-power" data-device-id="${escapeHtml(d.device_id)}" data-channel="${escapeHtml(chKey)}" data-next-val="${isOn ? "false" : "true"}">${isOn ? "ON" : "OFF"}</button>
+                            <button class="btn sm ${z.muted ? "warn" : ""}" data-action="av-zone-mute" data-device-id="${escapeHtml(d.device_id)}" data-channel="${escapeHtml(chKey)}" data-next-val="${z.muted ? "false" : "true"}">${z.muted ? "Muted" : "Mute"}</button>
+                            <select data-action="av-zone-source" data-device-id="${escapeHtml(d.device_id)}" data-channel="${escapeHtml(chKey)}">
+                              <option value="0" ${num(z.source) === 0 ? "selected" : ""}>Off</option>
+                              ${Array.from({ length: maxSrc }, (_, i) => i + 1)
+                                .map(
+                                  (src) =>
+                                    `<option value="${src}" ${num(z.source) === src ? "selected" : ""}>In ${src}</option>`
+                                )
+                                .join("")}
+                            </select>
+                            <input type="range" min="0" max="100" value="${num(z.volume_pct, 25)}" data-action="av-zone-vol" data-device-id="${escapeHtml(d.device_id)}" data-channel="${escapeHtml(chKey)}" />
+                            <span class="muted vol-lbl">${num(z.volume_pct, 25)}%</span>
+                          </div>`;
+                      })
+                      .join("")}
+                  </div>
+                </div>`
+              : ""
+          }
+        `;
+      } else if (d.pack_id === "unifi") {
+        const aps = Array.isArray(st.devices) ? st.devices : [];
+        const clients = Array.isArray(st.clients) ? st.clients : [];
+        extraHtml = `
+          <div class="pill-list">
+            <span class="pill">APs ${num(st.ap_online_count)}/${num(st.ap_count, aps.length)}</span>
+            <span class="pill">Clients ${num(st.client_online_count)}/${num(st.client_count, clients.length)}</span>
+            ${st.tls_enabled ? `<span class="badge ok">HTTPS :${num(st.https_port)}</span>` : ""}
+          </div>
+          ${
+            aps.length
+              ? `<div class="sub-section">
+                  <div class="sub-head"><span>Access Points (${aps.length})</span></div>
+                  <div class="sub-list">
+                    ${aps
+                      .map((ap) => {
+                        const isOnline = num(ap.state) === 1;
+                        const isMesh = ap.uplink?.type === "wireless";
+                        return `
+                          <div class="unifi-row">
+                            <div>
+                              <strong>${escapeHtml(ap.name || ap.mac)}</strong>
+                              <span class="muted">${escapeHtml(ap.model || "")} • ${escapeHtml(ap.ip || "")}</span>
+                              <span class="badge ${isMesh ? "warn" : ""}">${isMesh ? "mesh" : "wire"}</span>
+                            </div>
+                            <button class="btn sm ${isOnline ? "ok" : "err"}" data-action="unifi-ap-toggle" data-device-id="${escapeHtml(d.device_id)}" data-mac="${escapeHtml(ap.mac)}" data-next-online="${isOnline ? "false" : "true"}">${isOnline ? "ONLINE" : "OFFLINE"}</button>
+                          </div>`;
+                      })
+                      .join("")}
+                  </div>
+                </div>`
+              : ""
+          }
+          ${
+            clients.length
+              ? `<div class="sub-section">
+                  <div class="sub-head"><span>Clients (${clients.length})</span></div>
+                  <div class="sub-list">
+                    ${clients
+                      .map((cl) => {
+                        const isOnline = Boolean(cl.online);
+                        const curAp = String(cl.ap_mac || "").toLowerCase();
+                        return `
+                          <div class="unifi-row">
+                            <div>
+                              <strong>${escapeHtml(cl.name || cl.hostname || cl.mac)}</strong>
+                              <span class="muted">${escapeHtml(cl.ip || "")}</span>
+                            </div>
+                            <div class="btn-row">
+                              ${
+                                !cl.is_wired && aps.length
+                                  ? `<select data-action="unifi-client-roam" data-device-id="${escapeHtml(d.device_id)}" data-mac="${escapeHtml(cl.mac)}">
+                                      ${aps
+                                        .map(
+                                          (ap) =>
+                                            `<option value="${escapeHtml(ap.mac)}" ${String(ap.mac || "").toLowerCase() === curAp ? "selected" : ""}>${escapeHtml(ap.name || ap.mac)}</option>`
+                                        )
+                                        .join("")}
+                                    </select>`
+                                  : ""
+                              }
+                              <button class="btn sm ${isOnline ? "ok" : "err"}" data-action="unifi-client-toggle" data-device-id="${escapeHtml(d.device_id)}" data-mac="${escapeHtml(cl.mac)}" data-next-online="${isOnline ? "false" : "true"}">${isOnline ? "ONLINE" : "OFFLINE"}</button>
+                            </div>
+                          </div>`;
+                      })
+                      .join("")}
+                  </div>
+                </div>`
+              : ""
+          }
+        `;
+      }
+
+      return `
+        <div class="dev-card">
+          <div class="dev-head">
+            <strong>${escapeHtml(d.name)}</strong>
+            <div class="btn-row">
+              <span class="badge ok">${escapeHtml(d.pack_id)}</span>
+              <button class="btn sm ${d.online !== false ? "ok" : "err"}" data-action="orch-dev-online" data-device-id="${escapeHtml(d.device_id)}" data-next-online="${d.online !== false ? "false" : "true"}">${d.online !== false ? "ONLINE" : "OFFLINE"}</button>
+            </div>
+          </div>
+          <div class="dev-meta">
+            <code>${escapeHtml(d.protocol)}://${escapeHtml(d.host)}:${num(d.port)}</code>
+            <span class="badge">${escapeHtml(d.template_id)}</span>
+          </div>
+          ${extraHtml}
+          <div class="btn-row" style="margin-top:10px">
+            ${canReset ? `<button class="btn sm" data-action="orch-dev-reset" data-device-id="${escapeHtml(d.device_id)}">Reset</button>` : ""}
+            <button class="btn sm danger" data-action="orch-delete-device" data-device-id="${escapeHtml(d.device_id)}">Remove</button>
+          </div>
+        </div>`;
+    };
+
+    const scenarioClass = (cat) => {
+      if (cat === "recovery") return "ok";
+      if (cat === "network_fault" || cat === "hardware_stress") return "warn";
+      if (cat === "audio") return "primary";
+      if (cat === "reset") return "danger";
+      return "";
+    };
+
     const openPacks = packs.filter((p) => p.category !== "vendor_opt_in");
     const vendorPacks = packs.filter((p) => p.category === "vendor_opt_in");
+    const nextIps = ipam.next_available_ips || {};
 
     return `
       <div class="toolbar">
         <span class="badge ok">CONNECTED</span>
         <code>${escapeHtml(orch.orchestrator_url || "")}</code>
         <span class="badge">${escapeHtml(orch.network_mode || "port_multiplex")}</span>
+        <span class="badge ${ping.enabled ? "ok" : ""}">ICMP Ping: ${ping.enabled ? "ON" : "OFF"} (${num(ping.active_count)} IPs)</span>
+        <span class="badge">IPAM: ${num(ipam.allocated_count)} allocated</span>
+        <button class="btn sm primary" data-action="orch-reconcile">Reconcile Topology</button>
         <button class="btn sm" data-action="orch-refresh">Refresh Orchestrator</button>
       </div>
+
+      ${
+        scenarios.length
+          ? `<div class="panel" style="margin-bottom:16px">
+              <h3>1-Click Multi-Simulator Scenarios</h3>
+              <p class="muted">Trigger coordinated cross-protocol faults, recovery, load spikes, audio scenes, or full lab resets.</p>
+              <div class="btn-row" style="margin-top:8px">
+                ${scenarios
+                  .map(
+                    (sc) =>
+                      `<button class="btn sm ${scenarioClass(sc.category)}" data-action="orch-run-scenario" data-scenario-id="${escapeHtml(sc.id)}" title="${escapeHtml(sc.description || "")}" ${this._scenarioBusy === sc.id ? "disabled" : ""}>${escapeHtml(sc.name)}</button>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }
+
+      <div class="chaos-grid" style="margin-bottom:16px">
+        <div class="panel">
+          <div class="dev-head">
+            <h3>Auto-Roam</h3>
+            <span class="badge ${roam.enabled ? "ok" : ""}">${roam.enabled ? "RUNNING" : "PAUSED"}</span>
+          </div>
+          <div class="muted">Roams: <strong>${num(roam.roam_count)}</strong>${roam.last_roam?.client_name ? ` • ${escapeHtml(roam.last_roam.client_name)} → ${escapeHtml(roam.last_roam.to_ap_name || "")}` : ""}</div>
+          <div class="btn-row" style="margin-top:8px">
+            <button class="btn sm ${roam.enabled ? "warn" : "ok"}" data-action="chaos-roam-toggle" data-next-enabled="${roam.enabled ? "false" : "true"}">${roam.enabled ? "Pause" : "Start"}</button>
+            <button class="btn sm" data-action="chaos-roam-trigger">Roam Now</button>
+            <select data-action="chaos-roam-interval">
+              ${[15, 30, 60]
+                .map(
+                  (m) =>
+                    `<option value="${m}" ${num(roam.interval_minutes, 60) === m ? "selected" : ""}>${m}m</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="dev-head">
+            <h3>Auto-Outage</h3>
+            <span class="badge ${outage.enabled ? "ok" : ""}">${outage.enabled ? "RUNNING" : "PAUSED"}</span>
+          </div>
+          <div class="muted">Active: <strong>${num(outage.active_outages?.length)}</strong> • Cycles: <strong>${num(outage.cycle_count)}</strong></div>
+          <div class="btn-row" style="margin-top:8px">
+            <button class="btn sm ${outage.enabled ? "warn" : "ok"}" data-action="chaos-outage-toggle" data-next-enabled="${outage.enabled ? "false" : "true"}">${outage.enabled ? "Pause" : "Start"}</button>
+            <button class="btn sm" data-action="chaos-outage-trigger">Rotate Now</button>
+            <select data-action="chaos-outage-scope">
+              ${["clients", "aps", "switch_ports", "all"]
+                .map(
+                  (sc) =>
+                    `<option value="${sc}" ${outage.scope === sc ? "selected" : ""}>${sc}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="dev-head">
+            <h3>Telemetry Drift</h3>
+            <span class="badge ${tel.enabled ? "ok" : ""}">${tel.enabled ? "RUNNING" : "PAUSED"}</span>
+          </div>
+          <div class="muted">Ticks: <strong>${num(tel.ticks)}</strong> (CPU &amp; temp drift)</div>
+          <div class="btn-row" style="margin-top:8px">
+            <button class="btn sm ${tel.enabled ? "warn" : "ok"}" data-action="chaos-tel-toggle" data-next-enabled="${tel.enabled ? "false" : "true"}">${tel.enabled ? "Pause" : "Start"}</button>
+            <button class="btn sm" data-action="chaos-tel-trigger">Tick Now</button>
+            <select data-action="chaos-tel-interval">
+              ${[15, 30, 60]
+                .map(
+                  (s) =>
+                    `<option value="${s}" ${num(tel.interval_seconds, 30) === s ? "selected" : ""}>${s}s</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="dev-head">
+            <h3>Port Error / Flap Stress</h3>
+            <span class="badge ${stress.port_currently_down ? "err" : stress.enabled ? "ok" : ""}">${stress.port_currently_down ? "DOWN" : stress.enabled ? "RUNNING" : "PAUSED"}</span>
+          </div>
+          <div class="muted">Ticks: <strong>${num(stress.ticks)}</strong></div>
+          <div class="btn-row" style="margin-top:8px">
+            <button class="btn sm ${stress.enabled ? "warn" : "ok"}" data-action="chaos-stress-toggle" data-next-enabled="${stress.enabled ? "false" : "true"}">${stress.enabled ? "Pause" : "Start"}</button>
+            <button class="btn sm" data-action="chaos-stress-trigger">Pulse Now</button>
+            <select data-action="chaos-stress-mode">
+              ${["errors", "flap", "both"]
+                .map((m) => `<option value="${m}" ${sForm.mode === m ? "selected" : ""}>${m}</option>`)
+                .join("")}
+            </select>
+            <input class="mini-num" type="number" min="1" max="256" value="${num(sForm.if_index, 3)}" data-action="chaos-stress-port" title="Switch port index" />
+            <input class="mini-num" type="number" min="1" max="5000" value="${num(sForm.error_burst, 25)}" data-action="chaos-stress-burst" title="Error burst size" />
+          </div>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-bottom:16px">
+        <h3>Smart IPAM Preview</h3>
+        <div class="inline-form">
+          <select data-action="ipam-pack">
+            ${["snmp", "unifi_ap", "unifi_client", "av_matrix", "mqtt", "http_rest", "modbus", "mdns_ssdp"]
+              .map(
+                (p) => `<option value="${p}" ${this._ipamForm.pack_id === p ? "selected" : ""}>${p}</option>`
+              )
+              .join("")}
+          </select>
+          <select data-action="ipam-vlan">
+            <option value="10" ${num(this._ipamForm.vlan, 10) === 10 ? "selected" : ""}>VLAN 10 (Main LAN)</option>
+            <option value="20" ${num(this._ipamForm.vlan, 10) === 20 ? "selected" : ""}>VLAN 20 (IoT / Guest)</option>
+          </select>
+          <button class="btn sm primary" data-action="orch-ipam-preview">Preview Allocation</button>
+        </div>
+        ${
+          this._ipamPreview
+            ? `<div class="pill-list">
+                <span class="badge ok">${escapeHtml(this._ipamPreview.pack_id)}</span>
+                <span class="pill">Host: <code>${escapeHtml(this._ipamPreview.suggested_host || "—")}</code></span>
+                ${this._ipamPreview.suggested_port !== null && this._ipamPreview.suggested_port !== undefined ? `<span class="pill">Port: <code>${num(this._ipamPreview.suggested_port)}</code></span>` : ""}
+                <span class="pill">MAC: <code>${escapeHtml(this._ipamPreview.suggested_mac || "—")}</code></span>
+                ${this._ipamPreview.subnet ? `<span class="pill">Subnet: <code>${escapeHtml(this._ipamPreview.subnet)}</code></span>` : ""}
+                <span class="pill">Allocated: ${num(this._ipamPreview.allocated_count)}</span>
+              </div>`
+            : `<div class="pill-list">
+                ${Object.entries(nextIps)
+                  .map(([k, v]) => `<span class="pill">${escapeHtml(k)}: <code>${escapeHtml(v || "—")}</code></span>`)
+                  .join("")}
+              </div>`
+        }
+      </div>
+
       <h3>Open-Standard Packs</h3>
       <div class="device-grid" style="margin:8px 0 16px">${openPacks.map(renderPackCard).join("")}</div>
       <h3>Opt-In Vendor Packs (Off by Default)</h3>
@@ -1182,28 +2030,32 @@ class HaSimulatorLabStudio extends HTMLElement {
         ${
           devices.length === 0
             ? `<div class="empty-box" style="margin-top:8px">No protocol devices spawned yet. Enable a pack and click + Spawn above.</div>`
-            : `<div class="device-grid" style="margin-top:10px">
-                ${devices
-                  .map(
-                    (d) => `
-                      <div class="dev-card">
-                        <div class="dev-head">
-                          <strong>${escapeHtml(d.name)}</strong>
-                          <span class="badge ok">${escapeHtml(d.pack_id)}</span>
-                        </div>
-                        <div class="dev-meta">
-                          <code>${escapeHtml(d.protocol)}://${escapeHtml(d.host)}:${num(d.port)}</code>
-                          <span class="badge">${escapeHtml(d.template_id)}</span>
-                        </div>
-                        <div class="btn-row" style="margin-top:10px">
-                          <button class="btn sm danger" data-action="orch-delete-device" data-device-id="${escapeHtml(d.device_id)}">Remove</button>
-                        </div>
-                      </div>`
-                  )
-                  .join("")}
-              </div>`
+            : `<div class="endpoint-grid" style="margin-top:10px">${devices.map(renderEndpointCard).join("")}</div>`
         }
       </div>
+      ${
+        recentEvents.length
+          ? `<div class="panel" style="margin-top:16px">
+              <h3>Recent Cross-Simulator Events</h3>
+              <div class="event-list">
+                ${recentEvents
+                  .slice(0, 6)
+                  .map(
+                    (ev) =>
+                      `<div class="event-row"><span class="badge">${escapeHtml(ev.kind || "event")}</span> <span>${escapeHtml(
+                        ev.scenario_id ||
+                          (ev.if_index !== undefined ? `port ${ev.if_index} effective_up=${ev.effective_up}` : "") ||
+                          ev.client_name ||
+                          ev.action ||
+                          ev.device_id ||
+                          ""
+                      )}</span></div>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }
     `;
   }
 
@@ -1332,6 +2184,23 @@ class HaSimulatorLabStudio extends HTMLElement {
         .dev-meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11px; color: #94a3b8; margin-top: 4px; }
         .badge { font-size: 10px; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; background: rgba(148,163,184,0.18); color: #cbd5e1; }
         .badge.ok { background: rgba(34,197,94,0.2); color: #86efac; }
+        .badge.warn { background: rgba(245,158,11,0.22); color: #fde68a; }
+        .badge.err { background: rgba(239,68,68,0.24); color: #fecaca; }
+        .chaos-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+        .sub-section { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+        .sub-head { display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 600; color: #cbd5e1; margin-bottom: 6px; }
+        .sub-list, .port-grid, .event-list { display: flex; flex-direction: column; gap: 6px; }
+        .panel > .sub-list { margin-top: 10px; }
+        .endpoint-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 12px; }
+        .port-row, .unifi-row, .event-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; font-size: 11px; }
+        .port-label { display: inline-flex; align-items: center; gap: 6px; }
+        .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: #64748b; }
+        .dot.up { background: #22c55e; }
+        .dot.down { background: #ef4444; }
+        .zone-row { display: grid; grid-template-columns: minmax(70px, 1.1fr) auto auto auto minmax(60px, 1fr) 34px; align-items: center; gap: 6px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; font-size: 11px; }
+        .zone-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .vol-lbl { text-align: right; font-variant-numeric: tabular-nums; }
+        .btn.err { background: rgba(239,68,68,0.22); border-color: rgba(239,68,68,0.55); color: #fecaca; }
         .btn-row, .inline-form, .toolbar, .status-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
         .inline-form { margin-top: 10px; }
         .inline-form input[type="text"] { min-width: 0; flex: 1 1 120px; }
