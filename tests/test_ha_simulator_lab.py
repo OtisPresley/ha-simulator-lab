@@ -102,8 +102,26 @@ def test_metadata_translations_services_and_brand_assets() -> None:
     assert expected_svcs <= set(en["services"])
 
     brand_dir = COMP_DIR / "brand"
-    for fname in ("icon.png", "icon@2x.png", "dark_icon.png", "dark_icon@2x.png"):
-        assert (brand_dir / fname).is_file()
+    from PIL import Image
+
+    expected_brand = {
+        "icon.png": (256, 256),
+        "icon@2x.png": (512, 512),
+        "dark_icon.png": (256, 256),
+        "dark_icon@2x.png": (512, 512),
+        "logo.png": (1169, 256),
+        "logo@2x.png": (2048, 448),
+        "dark_logo.png": (1169, 256),
+        "dark_logo@2x.png": (2048, 448),
+    }
+    for fname, dims in expected_brand.items():
+        path = brand_dir / fname
+        assert path.is_file(), f"Missing brand asset: {fname}"
+        with Image.open(path) as img:
+            assert img.size == dims, f"{fname} size {img.size} != {dims}"
+            assert img.mode == "RGBA"
+    for base in ("icon.png", "icon@2x.png", "logo.png", "logo@2x.png"):
+        assert (brand_dir / base).read_bytes() != (brand_dir / f"dark_{base}").read_bytes()
 
 
 def test_validate_orchestrator_url() -> None:
