@@ -17,7 +17,7 @@ jobs:
     uses: OtisPresley/.github/.github/workflows/hacs-common.yaml@main
     with:
       profile: strict
-      test_dependencies: "pytest-asyncio quickjs pillow pyyaml"
+      test_dependencies: "pytest-asyncio quickjs pillow pyyaml pysnmp cryptography"
 
   privacy-check:
     name: Privacy & Secret Leak Check
