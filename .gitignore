@@ -11,3 +11,4 @@ sim_state/
 mounts/custom_components/*
 !mounts/custom_components/.gitkeep
 .env
+.sim_lab_target.env

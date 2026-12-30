@@ -320,11 +320,15 @@ def _seed_device_mib(
             oids[(1, 3, 6, 1, 4, 1, 674, 10895, 5000, 2, 6132, 1, 1, 15, 1, 1, 1, 2, 1, idx)] = ("2", mw)
 
     if not is_gateway:
+        oids[(1, 3, 6, 1, 2, 1, 17, 1, 1, 0)] = ("4x", "020000001000")  # dot1dBaseBridgeAddress
         oids[OID_POE_MAIN_POWER] = ("66", poe_budget_w)
         oids[OID_POE_MAIN_STATUS] = ("2", 1)
         oids[OID_POE_MAIN_CONSUMED] = ("66", round(total_poe_mw / 1000))
         # LLDP-MIB synthetic local/remote neighbor
         oids[(1, 0, 8802, 1, 1, 2, 1, 3, 3, 0)] = ("4", name)
+        oids[(1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 3, 1)] = ("4", "Gi1/0/1")  # lldpLocPortId
+        oids[(1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 4, 1)] = ("4", "Lab Port 1")  # lldpLocPortDesc
+        oids[(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 5, 100, 1, 1)] = ("4x", "020000009901")  # lldpRemChassisId
         oids[(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 9, 100, 1, 1)] = ("4", "lab-gateway")
         oids[(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 7, 100, 1, 1)] = ("4", "eth0")
         oids[(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 8, 100, 1, 1)] = ("4", "Gateway Uplink")
@@ -334,6 +338,8 @@ def _seed_device_mib(
         oids[(1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 2, *sample_mac)] = ("2", 1)
         oids[(1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 3, *sample_mac)] = ("2", 3)
         oids[(1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 2, 10, *sample_mac)] = ("2", 1)
+    else:
+        oids[(1, 3, 6, 1, 2, 1, 17, 1, 1, 0)] = ("4x", "020000009901")  # dot1dBaseBridgeAddress
 
     # Synthetic IP-MIB ARP entry
     arp_idx = (1, 10, 250, 1, 50)
