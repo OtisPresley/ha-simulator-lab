@@ -275,7 +275,7 @@ def test_frontend_card_js_valid_and_no_inline_handlers() -> None:
 
     ctx = quickjs.Context()
     ctx.eval("class HTMLElement {}; const customElements = { get: () => false, define: () => {} }; const window = {};")
-    ctx.eval(src)
+    ctx.module(src)
 
 
 @pytest.mark.asyncio

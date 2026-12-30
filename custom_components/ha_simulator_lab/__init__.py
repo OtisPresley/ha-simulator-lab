@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from typing import Any
@@ -38,17 +39,39 @@ from .websocket_api import async_register_websocket_commands
 _LOGGER = logging.getLogger(__name__)
 
 
+def _read_manifest_version() -> str:
+    manifest_path = os.path.join(os.path.dirname(__file__), "manifest.json")
+    with open(manifest_path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    return str(data.get("version") or INTEGRATION_VERSION)
+
+
+async def _async_get_version(hass: HomeAssistant) -> str:
+    try:
+        from homeassistant.loader import async_get_integration
+
+        integration = await async_get_integration(hass, DOMAIN)
+        if getattr(integration, "version", None):
+            return str(integration.version)
+    except Exception:
+        pass
+    try:
+        return await hass.async_add_executor_job(_read_manifest_version)
+    except Exception:
+        return INTEGRATION_VERSION
+
+
 async def _async_register_frontend(hass: HomeAssistant, register_sidebar: bool) -> None:
     domain_data = hass.data.setdefault(DOMAIN, {})
     frontend_dir = os.path.join(os.path.dirname(__file__), "frontend")
     card_path = os.path.join(frontend_dir, CARD_JS_FILENAME)
-    cache_tag = INTEGRATION_VERSION
+    version = await _async_get_version(hass)
+    card_url = f"{CARD_URL_BASE}/{CARD_JS_FILENAME}?v={version}"
     try:
         mtime = await hass.async_add_executor_job(os.path.getmtime, card_path)
-        cache_tag = f"{INTEGRATION_VERSION}.{int(mtime)}"
+        card_url = f"{CARD_URL_BASE}/{CARD_JS_FILENAME}?v={version}&t={int(mtime)}"
     except OSError:
         pass
-    card_url = f"{CARD_URL_BASE}/{CARD_JS_FILENAME}?v={cache_tag}"
 
     if not domain_data.get("_static_registered"):
         if hasattr(hass, "http") and hass.http is not None:

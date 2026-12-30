@@ -4,7 +4,21 @@ A generic, vendor-agnostic Home Assistant development and simulation sandbox.
 
 Build complete virtual smart homes directly inside Home Assistant—zero YAML editing, zero restarts, zero bundled personal data, and full support for **13 native Home Assistant entity platforms**.
 
-> **Status:** Phases 1, 2 & 3 complete — standalone HACS integration (13 native platforms), Live HA API Cloner & file importer, pluggable protocol simulator orchestrator (5 open-standard + 2 opt-in vendor packs), HA OS add-on, isolated `docker compose` stack, CLI bundle exporter, and CI privacy-leak check.
+> Standalone HACS integration (13 native platforms), Live HA API Cloner & file importer, pluggable protocol simulator orchestrator (5 open-standard + 2 opt-in vendor packs), HA OS add-on, isolated `docker compose` stack, CLI bundle exporter, and CI privacy-leak check.
+
+## Studio UI
+
+### Home Builder
+![Home Builder tab showing presets, rooms, household simulator, and bulk device generator](docs/images/studio-home-builder.png)
+
+### Virtual Devices & Procedural Camera Previews
+![Virtual Devices tab showing live procedural camera preview with person detection overlay and device controls](docs/images/studio-virtual-devices.png)
+
+### Clone & Import
+![Clone & Import tab with live HA API cloner and drag-and-drop JSON importer](docs/images/studio-clone-import.png)
+
+### Protocol Packs
+![Protocol Packs tab connected to the orchestrator showing open-standard and opt-in vendor packs](docs/images/studio-protocol-packs.png)
 
 ## Features
 

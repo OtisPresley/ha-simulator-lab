@@ -5,7 +5,13 @@
  * virtual smart homes across 13 native Home Assistant platforms.
  */
 
-const CARD_VERSION = "0.1.0";
+const CARD_VERSION = (() => {
+  try {
+    return new URL(import.meta.url).searchParams.get("v") || "0.1.0";
+  } catch {
+    return "0.1.0";
+  }
+})();
 const DOMAIN = "ha_simulator_lab";
 
 function escapeHtml(val) {
@@ -30,6 +36,7 @@ class HaSimulatorLabStudio extends HTMLElement {
     this._hass = null;
     this._config = {};
     this._isPanel = false;
+    this._narrow = false;
     this._activeTab = "builder";
     this._data = null;
     this._loading = false;
@@ -38,7 +45,11 @@ class HaSimulatorLabStudio extends HTMLElement {
     this._toastTimer = null;
     this._filterRoom = "";
     this._filterPlatform = "";
+    this._filterQuery = "";
+    this._camRev = 0;
     this._exportText = "";
+    this._confirmReset = false;
+    this._confirmResetTimer = null;
     this._addModalOpen = false;
     this._addForm = { template_id: "light", name: "", area_id: "" };
     this._genCounts = {
@@ -74,6 +85,14 @@ class HaSimulatorLabStudio extends HTMLElement {
     this._config = config || {};
   }
 
+  set narrow(val) {
+    const next = Boolean(val);
+    if (next !== this._narrow) {
+      this._narrow = next;
+      this._render();
+    }
+  }
+
   set hass(hass) {
     this._hass = hass;
     if (!this._eventsBound && this.shadowRoot) {
@@ -81,6 +100,7 @@ class HaSimulatorLabStudio extends HTMLElement {
       this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
       this.shadowRoot.addEventListener("change", (e) => this._onChange(e));
       this.shadowRoot.addEventListener("input", (e) => this._onInput(e));
+      this.shadowRoot.addEventListener("keydown", (e) => this._onKeyDown(e));
       this.shadowRoot.addEventListener("dragenter", (e) => this._onDragOver(e));
       this.shadowRoot.addEventListener("dragover", (e) => this._onDragOver(e));
       this.shadowRoot.addEventListener("dragleave", (e) => this._onDragLeave(e));
@@ -146,6 +166,7 @@ class HaSimulatorLabStudio extends HTMLElement {
         return;
       }
       if (action === "refresh") {
+        this._camRev += 1;
         await this._loadState();
         if (this._activeTab === "packs") {
           await this._loadOrchestrator();
@@ -198,6 +219,7 @@ class HaSimulatorLabStudio extends HTMLElement {
         return;
       }
       if (action === "hh-step") {
+        this._camRev += 1;
         await this._ws("update_household_sim", { step_now: true });
         await this._loadState(true);
         return;
@@ -212,6 +234,13 @@ class HaSimulatorLabStudio extends HTMLElement {
         this._render();
         return;
       }
+      if (action === "modal-backdrop") {
+        if (e.target.classList?.contains("modal-backdrop")) {
+          this._addModalOpen = false;
+          this._render();
+        }
+        return;
+      }
       if (action === "submit-add-device") {
         const name = (this._addForm.name || "").trim();
         if (!name) {
@@ -223,6 +252,7 @@ class HaSimulatorLabStudio extends HTMLElement {
           name,
           area_id: this._addForm.area_id || null,
         });
+        this._camRev += 1;
         this._addModalOpen = false;
         this._addForm = { ...this._addForm, name: "" };
         this._showToast(`Created "${name}"`, "success");
@@ -236,6 +266,18 @@ class HaSimulatorLabStudio extends HTMLElement {
         return;
       }
       if (action === "reset-devices") {
+        if (!this._confirmReset) {
+          this._confirmReset = true;
+          clearTimeout(this._confirmResetTimer);
+          this._confirmResetTimer = setTimeout(() => {
+            this._confirmReset = false;
+            this._render();
+          }, 4000);
+          this._showToast("Click again within 4s to remove all virtual devices", "warn");
+          return;
+        }
+        this._confirmReset = false;
+        clearTimeout(this._confirmResetTimer);
         const res = await this._ws("reset_devices");
         this._showToast(`Removed ${num(res.removed)} virtual devices`, "info");
         await this._loadState(true);
@@ -244,6 +286,7 @@ class HaSimulatorLabStudio extends HTMLElement {
       if (action === "dev-toggle") {
         const field = btn.getAttribute("data-field") || "is_on";
         const nextVal = btn.getAttribute("data-next-val") === "true";
+        this._camRev += 1;
         await this._ws("update_device", { device_id: devId, payload: { state: { [field]: nextVal } } });
         await this._loadState(true);
         return;
@@ -251,6 +294,7 @@ class HaSimulatorLabStudio extends HTMLElement {
       if (action === "dev-set-state") {
         const field = btn.getAttribute("data-field");
         const val = btn.getAttribute("data-val");
+        this._camRev += 1;
         await this._ws("update_device", { device_id: devId, payload: { state: { [field]: val } } });
         await this._loadState(true);
         return;
@@ -274,6 +318,24 @@ class HaSimulatorLabStudio extends HTMLElement {
         this._exportText = JSON.stringify(profile, null, 2);
         this._showToast("Profile exported below", "success");
         this._render();
+        return;
+      }
+      if (action === "copy-export") {
+        if (!this._exportText) return;
+        await navigator.clipboard.writeText(this._exportText);
+        this._showToast("Profile JSON copied to clipboard", "success");
+        return;
+      }
+      if (action === "download-export") {
+        if (!this._exportText) return;
+        const blob = new Blob([this._exportText], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "ha-simulator-lab-profile.json";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        this._showToast("Downloaded ha-simulator-lab-profile.json", "success");
         return;
       }
       if (action === "import-profile") {
@@ -481,6 +543,7 @@ class HaSimulatorLabStudio extends HTMLElement {
       }
       if (action === "dev-select") {
         const field = el.getAttribute("data-field");
+        this._camRev += 1;
         await this._ws("update_device", {
           device_id: devId,
           payload: { state: { [field]: el.value } },
@@ -606,6 +669,41 @@ class HaSimulatorLabStudio extends HTMLElement {
       this._cloneUrl = el.value;
     } else if (action === "clone-token") {
       this._cloneToken = el.value;
+    } else if (action === "filter-query") {
+      const selStart = el.selectionStart;
+      const selEnd = el.selectionEnd;
+      this._filterQuery = el.value;
+      this._render();
+      const restored = this.shadowRoot.querySelector('input[data-action="filter-query"]');
+      if (restored) {
+        restored.focus();
+        if (selStart !== null && selEnd !== null) {
+          try {
+            restored.setSelectionRange(selStart, selEnd);
+          } catch {
+            // search inputs on some engines may throw
+          }
+        }
+      }
+    }
+  }
+
+  _onKeyDown(e) {
+    if (e.key === "Escape" && this._addModalOpen) {
+      e.preventDefault();
+      this._addModalOpen = false;
+      this._render();
+      return;
+    }
+    if (e.key === "Enter") {
+      const target = e.target;
+      if (target?.getAttribute?.("data-role") === "room-name") {
+        e.preventDefault();
+        this.shadowRoot.querySelector('button[data-action="create-room"]')?.click();
+      } else if (this._addModalOpen && target?.closest?.(".modal-card") && target.tagName === "INPUT") {
+        e.preventDefault();
+        this.shadowRoot.querySelector('button[data-action="submit-add-device"]')?.click();
+      }
     }
   }
 
@@ -783,14 +881,20 @@ class HaSimulatorLabStudio extends HTMLElement {
     const areas = this._data?.areas || [];
     const areaMap = Object.fromEntries(areas.map((a) => [a.area_id, a.name]));
     const platforms = [...new Set(devices.map((d) => d.platform))].sort();
-    const filtered = devices.filter(
-      (d) =>
-        (!this._filterRoom || d.area_id === this._filterRoom) &&
-        (!this._filterPlatform || d.platform === this._filterPlatform)
-    );
+    const q = this._filterQuery.trim().toLowerCase();
+    const filtered = devices.filter((d) => {
+      if (this._filterRoom && d.area_id !== this._filterRoom) return false;
+      if (this._filterPlatform && d.platform !== this._filterPlatform) return false;
+      if (q) {
+        const hay = `${d.name || ""} ${d.entity_id || ""} ${d.platform || ""} ${areaMap[d.area_id] || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
 
     return `
       <div class="toolbar">
+        <input type="search" placeholder="Search devices..." value="${escapeHtml(this._filterQuery)}" data-action="filter-query" />
         <select data-action="filter-room">
           <option value="">All Rooms</option>
           ${areas.map((a) => `<option value="${escapeHtml(a.area_id)}" ${this._filterRoom === a.area_id ? "selected" : ""}>${escapeHtml(a.name)}</option>`).join("")}
@@ -807,8 +911,20 @@ class HaSimulatorLabStudio extends HTMLElement {
           ? `<div class="empty-box">No virtual devices match. Use the Home Builder tab to bulk-generate devices or click "+ Add Single Device".</div>`
           : `<div class="device-grid">
               ${filtered
-                .map(
-                  (d) => `
+                .map((d) => {
+                  let camHtml = "";
+                  if (d.platform === "camera") {
+                    const stObj = d.entity_id && this._hass?.states ? this._hass.states[d.entity_id] : null;
+                    const rawPic = stObj?.attributes?.entity_picture || "";
+                    const safePic =
+                      typeof rawPic === "string" && rawPic.startsWith("/api/camera_proxy/")
+                        ? `${rawPic}${rawPic.includes("?") ? "&" : "?"}rev=${this._camRev}`
+                        : "";
+                    if (safePic) {
+                      camHtml = `<div class="cam-frame"><img class="cam-preview" src="${escapeHtml(safePic)}" alt="${escapeHtml(d.name)}" loading="lazy" /></div>`;
+                    }
+                  }
+                  return `
                     <div class="dev-card">
                       <div class="dev-head">
                         <strong>${escapeHtml(d.name)}</strong>
@@ -818,12 +934,13 @@ class HaSimulatorLabStudio extends HTMLElement {
                         <code>${escapeHtml(d.entity_id || d.id)}</code>
                         ${d.area_id ? `<span>${escapeHtml(areaMap[d.area_id] || d.area_id)}</span>` : ""}
                       </div>
+                      ${camHtml}
                       <div class="btn-row" style="margin-top:10px">
                         ${this._renderDeviceControls(d)}
                         <button class="btn sm danger" data-action="delete-device" data-device-id="${escapeHtml(d.id)}">Delete</button>
                       </div>
-                    </div>`
-                )
+                    </div>`;
+                })
                 .join("")}
             </div>`
       }
@@ -948,7 +1065,7 @@ class HaSimulatorLabStudio extends HTMLElement {
 
       <div class="panel" style="margin-top:16px">
         <h3>Saved Protocol Snapshots (${snapshots.length})</h3>
-        <p class="muted">Scrubbed protocol captures stored locally for Phase 3 simulator packs.</p>
+        <p class="muted">Scrubbed protocol captures stored locally for simulator packs.</p>
         ${
           snapshots.length === 0
             ? `<div class="empty-box" style="margin-top:8px">No protocol snapshots imported yet.</div>`
@@ -1096,7 +1213,11 @@ class HaSimulatorLabStudio extends HTMLElement {
         <div class="panel">
           <h3>Export Portable Profile</h3>
           <p class="muted">Save your floors, rooms, SSID setting, and all virtual devices as clean shareable JSON.</p>
-          <button class="btn primary" data-action="export-profile">Generate Export JSON</button>
+          <div class="btn-row" style="margin-top:8px">
+            <button class="btn primary" data-action="export-profile">Generate Export JSON</button>
+            <button class="btn" data-action="copy-export" ${this._exportText ? "" : "disabled"}>Copy JSON</button>
+            <button class="btn" data-action="download-export" ${this._exportText ? "" : "disabled"}>Download .json</button>
+          </div>
           <textarea class="json-box" readonly placeholder="Click Generate Export JSON...">${escapeHtml(this._exportText)}</textarea>
         </div>
         <div class="panel">
@@ -1106,7 +1227,7 @@ class HaSimulatorLabStudio extends HTMLElement {
           <div class="btn-row" style="margin-top:10px">
             <button class="btn ok" data-action="import-profile" data-replace="false">Merge Import</button>
             <button class="btn warn" data-action="import-profile" data-replace="true">Replace All & Import</button>
-            <button class="btn danger" data-action="reset-devices">Reset All Devices</button>
+            <button class="btn danger" data-action="reset-devices">${this._confirmReset ? "Confirm Reset All?" : "Reset All Devices"}</button>
           </div>
         </div>
       </div>
@@ -1118,7 +1239,7 @@ class HaSimulatorLabStudio extends HTMLElement {
     const templates = this._data?.templates || {};
     const areas = this._data?.areas || [];
     return `
-      <div class="modal-backdrop">
+      <div class="modal-backdrop" data-action="modal-backdrop">
         <div class="modal-card">
           <div class="modal-head">
             <h3>Add Virtual Device</h3>
@@ -1196,6 +1317,8 @@ class HaSimulatorLabStudio extends HTMLElement {
         }
         .wrap { min-height: ${this._isPanel ? "100vh" : "auto"}; background: radial-gradient(circle at top right, rgba(56,189,248,0.12), transparent 45%), var(--bg); padding: 20px; box-sizing: border-box; border-radius: ${this._isPanel ? "0" : "14px"}; }
         .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
+        .title-row { display: flex; align-items: center; gap: 8px; }
+        .menu-btn { color: #e2e8f0; }
         h1 { margin: 0; font-size: 20px; color: #f8fafc; }
         h3 { margin: 0 0 6px; font-size: 15px; color: #f1f5f9; }
         .sub, .muted { font-size: 12px; color: #94a3b8; }
@@ -1211,7 +1334,10 @@ class HaSimulatorLabStudio extends HTMLElement {
         .badge.ok { background: rgba(34,197,94,0.2); color: #86efac; }
         .btn-row, .inline-form, .toolbar, .status-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
         .inline-form { margin-top: 10px; }
+        .inline-form input[type="text"] { min-width: 0; flex: 1 1 120px; }
         .toolbar { margin-bottom: 12px; }
+        .cam-frame { margin-top: 8px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: #020617; aspect-ratio: 16 / 9; }
+        .cam-preview { width: 100%; height: 100%; object-fit: cover; display: block; }
         .btn { background: #1e293b; border: 1px solid var(--border); color: #e2e8f0; padding: 7px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
         .btn.sm { padding: 5px 9px; font-size: 11px; }
         .btn.primary { background: rgba(56,189,248,0.22); border-color: rgba(56,189,248,0.55); color: #e0f2fe; }
@@ -1226,6 +1352,7 @@ class HaSimulatorLabStudio extends HTMLElement {
         .chip-x { background: transparent; border: none; color: #94a3b8; cursor: pointer; font-size: 11px; padding: 0 2px; line-height: 1; }
         .chip-x:hover { color: #fca5a5; }
         .dropzone { margin-top: 10px; padding: 18px 14px; border: 2px dashed rgba(56,189,248,0.4); border-radius: 12px; background: rgba(15,23,42,0.55); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; text-align: center; cursor: pointer; transition: border-color 0.15s, background 0.15s; font-size: 13px; color: #e2e8f0; }
+        .dropzone > * { pointer-events: none; }
         .dropzone:hover, .dropzone.drag-over { border-color: #38bdf8; background: rgba(56,189,248,0.14); }
         .gen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 10px; }
         .gen-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12px; }
@@ -1252,9 +1379,12 @@ class HaSimulatorLabStudio extends HTMLElement {
       </style>
       <div class="wrap">
         <div class="top">
-          <div>
-            <h1>HA Simulator Lab</h1>
-            <div class="sub">v${CARD_VERSION} • ${escapeHtml(modeLabel)} • ${areaCount} rooms • ${devCount} devices</div>
+          <div class="title-row">
+            ${this._isPanel && this._narrow ? '<ha-menu-button class="menu-btn"></ha-menu-button>' : ""}
+            <div>
+              <h1>HA Simulator Lab</h1>
+              <div class="sub">v${escapeHtml(CARD_VERSION)} • ${escapeHtml(modeLabel)} • ${areaCount} rooms • ${devCount} devices</div>
+            </div>
           </div>
           <div class="btn-row">
             <button class="btn" data-action="refresh">Refresh</button>
@@ -1273,6 +1403,13 @@ class HaSimulatorLabStudio extends HTMLElement {
         ${this._toast ? `<div class="toast ${escapeHtml(this._toast.kind)}">${escapeHtml(this._toast.msg)}</div>` : ""}
       </div>
     `;
+    if (this._isPanel && this._narrow) {
+      const menuBtn = this.shadowRoot.querySelector("ha-menu-button");
+      if (menuBtn) {
+        menuBtn.hass = this._hass;
+        menuBtn.narrow = this._narrow;
+      }
+    }
   }
 }
 
