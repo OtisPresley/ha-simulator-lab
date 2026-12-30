@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -27,3 +28,28 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 tools/check_privacy_leaks.py
+
+  pr-validation:
+    name: PR Metadata & Profile Check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Fetch changed files and validate PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          CHANGED_FILES_JSON="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '[.[].filename] | add // []' 2>/dev/null || gh api "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '[.[].filename]')"
+          export CHANGED_FILES_JSON
+          python3 tools/verify_pr.py

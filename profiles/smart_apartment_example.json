@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "name": "Smart Apartment Example",
+  "settings": {
+    "default_ssid": "LabWiFi"
+  },
+  "floors": [
+    {
+      "name": "Main Floor",
+      "level": 1,
+      "icon": "mdi:home-floor-1"
+    }
+  ],
+  "areas": [
+    {
+      "name": "Living Room",
+      "floor": "Main Floor",
+      "icon": "mdi:sofa"
+    },
+    {
+      "name": "Kitchen",
+      "floor": "Main Floor",
+      "icon": "mdi:silverware-fork-knife"
+    },
+    {
+      "name": "Bedroom",
+      "floor": "Main Floor",
+      "icon": "mdi:bed"
+    },
+    {
+      "name": "Entryway",
+      "floor": "Main Floor",
+      "icon": "mdi:door"
+    }
+  ],
+  "devices": [
+    {
+      "template_id": "light",
+      "name": "Living Room Ceiling Light",
+      "area": "Living Room",
+      "state": {
+        "is_on": true,
+        "brightness": 200
+      }
+    },
+    {
+      "template_id": "motion_sensor",
+      "name": "Entryway Motion Sensor",
+      "area": "Entryway",
+      "state": {
+        "is_on": false
+      }
+    },
+    {
+      "template_id": "lock",
+      "name": "Entryway Deadbolt",
+      "area": "Entryway",
+      "state": {
+        "is_locked": true
+      }
+    },
+    {
+      "template_id": "climate",
+      "name": "Main Thermostat",
+      "area": "Living Room",
+      "state": {
+        "hvac_mode": "heat_cool",
+        "target_temperature": 71.0,
+        "current_temperature": 70.5
+      }
+    },
+    {
+      "template_id": "camera",
+      "name": "Entryway Camera",
+      "area": "Entryway",
+      "state": {
+        "is_on": true,
+        "is_recording": false,
+        "motion_detection_enabled": true,
+        "image_file": "",
+        "scene": "normal",
+        "overlay_timestamp": true
+      }
+    }
+  ]
+}

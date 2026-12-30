@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a bug, error, or unexpected behavior in HA Simulator Lab.
+labels: ["bug"]
+body:
+  - type: input
+    id: ha_version
+    attributes:
+      label: Home Assistant Version
+      placeholder: e.g. 2026.12.0
+    validations:
+      required: true
+
+  - type: input
+    id: integration_version
+    attributes:
+      label: HA Simulator Lab Version
+      placeholder: e.g. v0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment_mode
+    attributes:
+      label: Deployment Mode
+      options:
+        - Standalone HACS Integration
+        - HA OS Add-on
+        - Docker Compose
+        - OCI Cloud / Remote
+    validations:
+      required: true
+
+  - type: input
+    id: component
+    attributes:
+      label: Affected Component or Simulator Pack
+      placeholder: e.g. camera platform, Live HA Cloner, mqtt pack, Studio UI
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and step-by-step instructions to reproduce it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Paste sanitized Home Assistant or orchestrator logs (remove tokens, passwords, and private IPs/MACs).
+      render: text
+    validations:
+      required: false

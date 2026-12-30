@@ -1,0 +1,36 @@
+name: Community Profile Submission
+description: Share a sanitized, reusable HA Simulator Lab virtual home profile JSON.
+labels: ["profile"]
+body:
+  - type: input
+    id: profile_name
+    attributes:
+      label: Profile Name
+      placeholder: e.g. Smart Studio Apartment
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Target Use Case
+      description: Describe the home layout and what integrations/automations this profile exercises.
+    validations:
+      required: true
+
+  - type: textarea
+    id: profile_json
+    attributes:
+      label: Sanitized Profile JSON
+      description: Paste exported HA Simulator Lab profile JSON (schema_version 1).
+      render: json
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy_confirm
+    attributes:
+      label: Privacy Confirmation
+      options:
+        - label: Zero personal data, tokens, real IPs/MACs, or private paths are included in this profile.
+          required: true
