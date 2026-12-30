@@ -1,0 +1,19 @@
+name: HACS Common Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: OtisPresley/.github/.github/workflows/hacs-common.yaml@main
+    with:
+      profile: strict
+      test_dependencies: "pytest-asyncio quickjs pillow pyyaml"

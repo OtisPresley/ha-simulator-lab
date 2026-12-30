@@ -1,0 +1,238 @@
+"""HA Simulator Lab custom integration."""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any
+
+import voluptuous as vol
+from homeassistant.components import frontend, panel_custom
+from homeassistant.components.http import StaticPathConfig
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.service import async_register_admin_service
+
+from .const import (
+    CARD_JS_FILENAME,
+    CARD_URL_BASE,
+    CONF_DEFAULT_SSID,
+    CONF_ORCHESTRATOR_URL,
+    CONF_REGISTER_SIDEBAR,
+    DEFAULT_ORCHESTRATOR_URL,
+    DEFAULT_REGISTER_SIDEBAR,
+    DEFAULT_SSID,
+    DOMAIN,
+    INTEGRATION_VERSION,
+    PLATFORMS,
+    SIDEBAR_ICON,
+    SIDEBAR_TITLE,
+    SIDEBAR_URL_PATH,
+)
+from .household_sim import HouseholdActivitySimulator
+from .virtual_devices import VirtualHomeManager
+from .websocket_api import async_register_websocket_commands
+
+_LOGGER = logging.getLogger(__name__)
+
+
+async def _async_register_frontend(hass: HomeAssistant, register_sidebar: bool) -> None:
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    frontend_dir = os.path.join(os.path.dirname(__file__), "frontend")
+    card_url = f"{CARD_URL_BASE}/{CARD_JS_FILENAME}?v={INTEGRATION_VERSION}"
+
+    if not domain_data.get("_static_registered"):
+        if hasattr(hass, "http") and hass.http is not None:
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig(CARD_URL_BASE, frontend_dir, cache_headers=False)]
+            )
+        frontend.add_extra_js_url(hass, card_url)
+        domain_data["_static_registered"] = True
+
+    if register_sidebar and not domain_data.get("_sidebar_registered"):
+        try:
+            await panel_custom.async_register_panel(
+                hass,
+                webcomponent_name="ha-simulator-lab-panel",
+                frontend_url_path=SIDEBAR_URL_PATH,
+                sidebar_title=SIDEBAR_TITLE,
+                sidebar_icon=SIDEBAR_ICON,
+                module_url=card_url,
+                require_admin=True,
+                embed_iframe=False,
+            )
+            domain_data["_sidebar_registered"] = True
+        except Exception as err:
+            _LOGGER.warning("Could not register Simulator Lab sidebar panel: %s", err)
+
+
+def _get_first_runtime(hass: HomeAssistant) -> dict[str, Any]:
+    for val in hass.data.get(DOMAIN, {}).values():
+        if isinstance(val, dict) and "virtual_manager" in val:
+            return val
+    raise HomeAssistantError("HA Simulator Lab is not configured")
+
+
+def _register_admin_services(hass: HomeAssistant) -> None:
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    if domain_data.get("_services_registered"):
+        return
+
+    async def _svc_apply_preset(call: ServiceCall) -> None:
+        try:
+            await _get_first_runtime(hass)["virtual_manager"].async_apply_home_preset(
+                str(call.data["preset_id"])
+            )
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def _svc_add_device(call: ServiceCall) -> None:
+        try:
+            await _get_first_runtime(hass)["virtual_manager"].async_add_device(
+                template_id=str(call.data["template_id"]),
+                name=str(call.data["name"]),
+                area_id=call.data.get("area_id"),
+            )
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def _svc_generate_devices(call: ServiceCall) -> None:
+        try:
+            await _get_first_runtime(hass)["virtual_manager"].async_generate_devices(
+                counts=dict(call.data["counts"]),
+                area_ids=call.data.get("area_ids"),
+                distribution=str(call.data.get("distribution", "even")),
+                seed=call.data.get("seed"),
+            )
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def _svc_update_device(call: ServiceCall) -> None:
+        try:
+            await _get_first_runtime(hass)["virtual_manager"].async_update_device(
+                str(call.data["device_id"]), dict(call.data["payload"])
+            )
+        except (KeyError, ValueError) as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def _svc_remove_device(call: ServiceCall) -> None:
+        try:
+            await _get_first_runtime(hass)["virtual_manager"].async_remove_device(
+                str(call.data["device_id"])
+            )
+        except KeyError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def _svc_reset_devices(_call: ServiceCall) -> None:
+        await _get_first_runtime(hass)["virtual_manager"].async_reset_all_devices()
+
+    async_register_admin_service(
+        hass, DOMAIN, "apply_preset", _svc_apply_preset, schema=vol.Schema({vol.Required("preset_id"): str})
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "add_device",
+        _svc_add_device,
+        schema=vol.Schema(
+            {
+                vol.Required("template_id"): str,
+                vol.Required("name"): str,
+                vol.Optional("area_id"): str,
+            }
+        ),
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "generate_devices",
+        _svc_generate_devices,
+        schema=vol.Schema(
+            {
+                vol.Required("counts"): dict,
+                vol.Optional("area_ids"): list,
+                vol.Optional("distribution", default="even"): str,
+                vol.Optional("seed"): vol.Coerce(int),
+            }
+        ),
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "update_device",
+        _svc_update_device,
+        schema=vol.Schema({vol.Required("device_id"): str, vol.Required("payload"): dict}),
+    )
+    async_register_admin_service(
+        hass, DOMAIN, "remove_device", _svc_remove_device, schema=vol.Schema({vol.Required("device_id"): str})
+    )
+    async_register_admin_service(hass, DOMAIN, "reset_devices", _svc_reset_devices, schema=vol.Schema({}))
+    domain_data["_services_registered"] = True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up HA Simulator Lab from a config entry."""
+    cfg = {**entry.data, **entry.options}
+    default_ssid = str(cfg.get(CONF_DEFAULT_SSID, DEFAULT_SSID) or DEFAULT_SSID)
+    orchestrator_url = str(cfg.get(CONF_ORCHESTRATOR_URL, DEFAULT_ORCHESTRATOR_URL) or "")
+    register_sidebar = bool(cfg.get(CONF_REGISTER_SIDEBAR, DEFAULT_REGISTER_SIDEBAR))
+
+    virtual_manager = VirtualHomeManager(hass, entry, default_ssid=default_ssid)
+    await virtual_manager.async_load()
+    if virtual_manager.default_ssid != default_ssid:
+        await virtual_manager.async_set_default_ssid(default_ssid)
+
+    household_sim = HouseholdActivitySimulator(hass, virtual_manager)
+
+    @callback
+    def _on_ha_stop(_event: Any) -> None:
+        household_sim.async_stop()
+
+    unsub_stop = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_ha_stop)
+
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    domain_data[entry.entry_id] = {
+        "virtual_manager": virtual_manager,
+        "household_sim": household_sim,
+        "orchestrator_url": orchestrator_url,
+        "unsub_stop": unsub_stop,
+    }
+
+    if not domain_data.get("_ws_registered"):
+        async_register_websocket_commands(hass)
+        domain_data["_ws_registered"] = True
+
+    _register_admin_services(hass)
+    await _async_register_frontend(hass, register_sidebar=register_sidebar)
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    return True
+
+
+async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload HA Simulator Lab."""
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        domain_data = hass.data.get(DOMAIN, {})
+        removed = domain_data.pop(entry.entry_id, None)
+        if isinstance(removed, dict):
+            if "household_sim" in removed:
+                removed["household_sim"].async_stop()
+            unsub_stop = removed.get("unsub_stop")
+            if callable(unsub_stop):
+                unsub_stop()
+        has_others = any(isinstance(v, dict) and "virtual_manager" in v for v in domain_data.values())
+        if not has_others and domain_data.get("_sidebar_registered"):
+            try:
+                frontend.async_remove_panel(hass, SIDEBAR_URL_PATH)
+                domain_data["_sidebar_registered"] = False
+            except Exception:
+                pass
+    return unload_ok

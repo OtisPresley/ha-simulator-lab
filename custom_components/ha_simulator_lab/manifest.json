@@ -1,0 +1,14 @@
+{
+  "domain": "ha_simulator_lab",
+  "name": "HA Simulator Lab",
+  "categories": ["computers_network.cloud_developer_tools"],
+  "codeowners": ["@OtisPresley"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "panel_custom", "websocket_api"],
+  "documentation": "https://github.com/OtisPresley/ha-simulator-lab",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/OtisPresley/ha-simulator-lab/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

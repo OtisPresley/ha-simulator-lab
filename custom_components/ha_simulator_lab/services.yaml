@@ -1,0 +1,104 @@
+apply_preset:
+  name: Apply Home Preset
+  description: Create missing floors and rooms from a generic home preset.
+  fields:
+    preset_id:
+      name: Preset ID
+      description: One of apartment, suburban_home, or smart_office.
+      required: true
+      selector:
+        select:
+          options:
+            - apartment
+            - suburban_home
+            - smart_office
+
+add_device:
+  name: Add Virtual Device
+  description: Create a single virtual smart-home device and immediately spawn its entity.
+  fields:
+    template_id:
+      name: Template ID
+      description: Device template (light, switch, lock, motion_sensor, camera, climate, vacuum, etc.).
+      required: true
+      selector:
+        text:
+    name:
+      name: Name
+      description: Display name for the virtual device.
+      required: true
+      selector:
+        text:
+    area_id:
+      name: Area ID
+      description: Optional Home Assistant room/area ID.
+      required: false
+      selector:
+        area:
+
+generate_devices:
+  name: Bulk Generate Virtual Devices
+  description: Procedurally create multiple virtual devices evenly or randomly across rooms.
+  fields:
+    counts:
+      name: Counts
+      description: "Mapping of template_id to quantity (e.g. light: 8, motion_sensor: 4)."
+      required: true
+      selector:
+        object:
+    area_ids:
+      name: Target Area IDs
+      description: Optional list of room area IDs (defaults to all rooms).
+      required: false
+      selector:
+        object:
+    distribution:
+      name: Distribution
+      description: even or random.
+      required: false
+      default: even
+      selector:
+        select:
+          options:
+            - even
+            - random
+    seed:
+      name: Random Seed
+      description: Optional integer seed for reproducible generation.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 2147483647
+
+update_device:
+  name: Update Virtual Device
+  description: Mutate state or metadata on a virtual device.
+  fields:
+    device_id:
+      name: Device ID
+      description: Managed virtual device ID.
+      required: true
+      selector:
+        text:
+    payload:
+      name: State Payload
+      description: JSON object of state fields or metadata updates.
+      required: true
+      selector:
+        object:
+
+remove_device:
+  name: Remove Virtual Device
+  description: Delete a virtual device and clean up its registry entries.
+  fields:
+    device_id:
+      name: Device ID
+      description: Managed virtual device ID to remove.
+      required: true
+      selector:
+        text:
+
+reset_devices:
+  name: Reset All Virtual Devices
+  description: Delete all virtual devices managed by HA Simulator Lab.

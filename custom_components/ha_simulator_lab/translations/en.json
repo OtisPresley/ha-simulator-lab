@@ -1,0 +1,116 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up HA Simulator Lab",
+        "description": "Create a standalone virtual smart home inside Home Assistant. Leave Orchestrator URL blank for standalone mode.",
+        "data": {
+          "default_ssid": "Default simulated Wi-Fi SSID",
+          "orchestrator_url": "Optional Orchestrator URL",
+          "register_sidebar": "Show Simulator Lab in the sidebar"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Invalid Orchestrator URL (use http/https without credentials or query parameters)."
+    },
+    "abort": {
+      "already_configured": "HA Simulator Lab is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "HA Simulator Lab Options",
+        "data": {
+          "default_ssid": "Default simulated Wi-Fi SSID",
+          "orchestrator_url": "Optional Orchestrator URL",
+          "register_sidebar": "Show Simulator Lab in the sidebar"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Invalid Orchestrator URL (use http/https without credentials or query parameters)."
+    }
+  },
+  "services": {
+    "apply_preset": {
+      "name": "Apply Home Preset",
+      "description": "Create missing floors and rooms from a generic home preset.",
+      "fields": {
+        "preset_id": {
+          "name": "Preset ID",
+          "description": "One of apartment, suburban_home, or smart_office."
+        }
+      }
+    },
+    "add_device": {
+      "name": "Add Virtual Device",
+      "description": "Create a single virtual smart-home device and immediately spawn its entity.",
+      "fields": {
+        "template_id": {
+          "name": "Template ID",
+          "description": "Device template identifier (light, switch, lock, motion_sensor, camera, climate, vacuum, etc.)."
+        },
+        "name": {
+          "name": "Name",
+          "description": "Display name for the virtual device."
+        },
+        "area_id": {
+          "name": "Area ID",
+          "description": "Optional Home Assistant room or area ID."
+        }
+      }
+    },
+    "generate_devices": {
+      "name": "Bulk Generate Virtual Devices",
+      "description": "Procedurally create multiple virtual devices evenly or randomly across rooms.",
+      "fields": {
+        "counts": {
+          "name": "Counts",
+          "description": "Mapping of template_id to quantity."
+        },
+        "area_ids": {
+          "name": "Target Area IDs",
+          "description": "Optional list of room area IDs."
+        },
+        "distribution": {
+          "name": "Distribution",
+          "description": "Distribute evenly or randomly across target rooms."
+        },
+        "seed": {
+          "name": "Random Seed",
+          "description": "Optional integer seed for reproducible generation."
+        }
+      }
+    },
+    "update_device": {
+      "name": "Update Virtual Device",
+      "description": "Mutate state or metadata on a virtual device.",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Managed virtual device ID."
+        },
+        "payload": {
+          "name": "State Payload",
+          "description": "JSON object of state fields or metadata updates."
+        }
+      }
+    },
+    "remove_device": {
+      "name": "Remove Virtual Device",
+      "description": "Delete a virtual device and clean up its registry entries.",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Managed virtual device ID to remove."
+        }
+      }
+    },
+    "reset_devices": {
+      "name": "Reset All Virtual Devices",
+      "description": "Delete all virtual devices managed by HA Simulator Lab."
+    }
+  }
+}
