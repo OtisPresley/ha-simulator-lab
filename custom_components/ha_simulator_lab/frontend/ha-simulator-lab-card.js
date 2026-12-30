@@ -63,6 +63,7 @@ class HaSimulatorLabStudio extends HTMLElement {
     this._uploadReplace = false;
     this._uploadResult = null;
     this._uploadBusy = false;
+    this._dragOver = false;
     this._orch = null;
     this._orchLoading = false;
     this._packSpawn = { pack_id: "", template_id: "", name: "" };
@@ -80,6 +81,10 @@ class HaSimulatorLabStudio extends HTMLElement {
       this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
       this.shadowRoot.addEventListener("change", (e) => this._onChange(e));
       this.shadowRoot.addEventListener("input", (e) => this._onInput(e));
+      this.shadowRoot.addEventListener("dragenter", (e) => this._onDragOver(e));
+      this.shadowRoot.addEventListener("dragover", (e) => this._onDragOver(e));
+      this.shadowRoot.addEventListener("dragleave", (e) => this._onDragLeave(e));
+      this.shadowRoot.addEventListener("drop", (e) => this._onDrop(e));
     }
     if (!this._data && !this._loading) {
       this._loadState();
@@ -337,6 +342,24 @@ class HaSimulatorLabStudio extends HTMLElement {
         }
         return;
       }
+      if (action === "browse-files") {
+        const inp = this.shadowRoot.querySelector('input[data-action="upload-files"]');
+        if (inp) inp.click();
+        return;
+      }
+      if (action === "remove-upload-file") {
+        const fname = btn.getAttribute("data-filename") || "";
+        this._uploadFiles = this._uploadFiles.filter((f) => f.filename !== fname);
+        this._uploadResult = null;
+        this._render();
+        return;
+      }
+      if (action === "clear-upload-files") {
+        this._uploadFiles = [];
+        this._uploadResult = null;
+        this._render();
+        return;
+      }
       if (action === "run-file-import") {
         const dryRun = btn.getAttribute("data-dry-run") === "true";
         if (!this._uploadFiles.length) {
@@ -347,7 +370,7 @@ class HaSimulatorLabStudio extends HTMLElement {
         this._render();
         try {
           const res = await this._ws("import_files", {
-            files: this._uploadFiles,
+            files: this._uploadFiles.map(({ filename, content }) => ({ filename, content })),
             domains: [...this._cloneDomains],
             anonymize: this._uploadAnonymize,
             replace: this._uploadReplace,
@@ -505,17 +528,68 @@ class HaSimulatorLabStudio extends HTMLElement {
         return;
       }
       if (action === "upload-files") {
-        const fileList = Array.from(el.files || []);
-        const loaded = [];
-        for (const f of fileList) {
-          const text = await f.text();
-          loaded.push({ filename: f.name, content: text });
-        }
-        this._uploadFiles = loaded;
-        this._uploadResult = null;
+        await this._ingestFiles(el.files);
+        el.value = "";
         this._render();
         return;
       }
+    } catch (err) {
+      this._showToast(err?.message || String(err), "error");
+    }
+  }
+
+  async _ingestFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const byName = new Map(this._uploadFiles.map((f) => [f.filename, f]));
+    let added = 0;
+    for (const f of files) {
+      const text = await f.text();
+      byName.set(f.name, { filename: f.name, content: text, size: num(f.size, text.length) });
+      added += 1;
+    }
+    this._uploadFiles = [...byName.values()];
+    this._uploadResult = null;
+    this._showToast(
+      `Loaded ${added} file${added === 1 ? "" : "s"}: ${files.map((f) => f.name).join(", ")}`,
+      "info"
+    );
+  }
+
+  _onDragOver(e) {
+    const dz = e.target.closest?.('[data-dropzone="upload"]');
+    if (!dz) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    this._dragOver = true;
+    dz.classList.add("drag-over");
+  }
+
+  _onDragLeave(e) {
+    const dz = e.target.closest?.('[data-dropzone="upload"]');
+    if (!dz) return;
+    if (e.relatedTarget && dz.contains(e.relatedTarget)) return;
+    e.preventDefault();
+    this._dragOver = false;
+    dz.classList.remove("drag-over");
+  }
+
+  async _onDrop(e) {
+    const dz = e.target.closest?.('[data-dropzone="upload"]');
+    if (!dz) return;
+    e.preventDefault();
+    e.stopPropagation();
+    this._dragOver = false;
+    dz.classList.remove("drag-over");
+    try {
+      const files = e.dataTransfer?.files;
+      if (!files || !files.length) {
+        this._showToast("No files found in drop", "warn");
+        return;
+      }
+      await this._ingestFiles(files);
+      this._render();
     } catch (err) {
       this._showToast(err?.message || String(err), "error");
     }
@@ -842,11 +916,21 @@ class HaSimulatorLabStudio extends HTMLElement {
         <div class="panel">
           <h3>File Importer (Registries & Snapshots)</h3>
           <p class="muted">Upload HA <code>.storage/core.*_registry</code> JSONs, <code>states.json</code>, Simulator Lab profiles, or protocol snapshots (<code>snmp</code>, <code>unifi</code>, <code>mqtt</code>, <code>modbus</code>, <code>av_matrix</code>).</p>
-          <input type="file" multiple accept=".json,application/json" data-action="upload-files" style="width:100%;box-sizing:border-box;margin-top:8px" />
+          <input type="file" multiple accept=".json,application/json" data-action="upload-files" style="display:none" />
+          <div class="dropzone ${this._dragOver ? "drag-over" : ""}" data-dropzone="upload" data-action="browse-files">
+            <strong>Drop JSON files here or click to browse</strong>
+            <span class="muted">Supports HA .storage/core.*_registry, states.json, Simulator Lab profiles, and protocol snapshots</span>
+          </div>
           <div class="pill-list">
             ${
               this._uploadFiles.length
-                ? this._uploadFiles.map((f) => `<span class="pill">${escapeHtml(f.filename)}</span>`).join("")
+                ? this._uploadFiles
+                    .map(
+                      (f) =>
+                        `<span class="pill file-chip">${escapeHtml(f.filename)} <span class="muted">(${Math.max(0.1, num(f.size, (f.content || "").length) / 1024).toFixed(1)} KB)</span> <button class="chip-x" type="button" data-action="remove-upload-file" data-filename="${escapeHtml(f.filename)}" title="Remove file">✕</button></span>`
+                    )
+                    .join("") +
+                  `<button class="btn sm" type="button" data-action="clear-upload-files">Clear</button>`
                 : `<span class="muted">No files selected yet.</span>`
             }
           </div>
@@ -1136,8 +1220,13 @@ class HaSimulatorLabStudio extends HTMLElement {
         .btn.danger { background: rgba(239,68,68,0.2); border-color: rgba(239,68,68,0.5); color: #fecaca; }
         input, select, textarea { background: #0f172a; border: 1px solid var(--border); color: #f8fafc; border-radius: 8px; padding: 6px 9px; font-size: 12px; }
         .mini-num { width: 70px; }
-        .pill-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+        .pill-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
         .pill { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); }
+        .file-chip { display: inline-flex; align-items: center; gap: 5px; }
+        .chip-x { background: transparent; border: none; color: #94a3b8; cursor: pointer; font-size: 11px; padding: 0 2px; line-height: 1; }
+        .chip-x:hover { color: #fca5a5; }
+        .dropzone { margin-top: 10px; padding: 18px 14px; border: 2px dashed rgba(56,189,248,0.4); border-radius: 12px; background: rgba(15,23,42,0.55); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; text-align: center; cursor: pointer; transition: border-color 0.15s, background 0.15s; font-size: 13px; color: #e2e8f0; }
+        .dropzone:hover, .dropzone.drag-over { border-color: #38bdf8; background: rgba(56,189,248,0.14); }
         .gen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 10px; }
         .gen-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12px; }
         .gen-item input { width: 56px; }

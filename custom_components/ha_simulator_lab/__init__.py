@@ -41,7 +41,14 @@ _LOGGER = logging.getLogger(__name__)
 async def _async_register_frontend(hass: HomeAssistant, register_sidebar: bool) -> None:
     domain_data = hass.data.setdefault(DOMAIN, {})
     frontend_dir = os.path.join(os.path.dirname(__file__), "frontend")
-    card_url = f"{CARD_URL_BASE}/{CARD_JS_FILENAME}?v={INTEGRATION_VERSION}"
+    card_path = os.path.join(frontend_dir, CARD_JS_FILENAME)
+    cache_tag = INTEGRATION_VERSION
+    try:
+        mtime = await hass.async_add_executor_job(os.path.getmtime, card_path)
+        cache_tag = f"{INTEGRATION_VERSION}.{int(mtime)}"
+    except OSError:
+        pass
+    card_url = f"{CARD_URL_BASE}/{CARD_JS_FILENAME}?v={cache_tag}"
 
     if not domain_data.get("_static_registered"):
         if hasattr(hass, "http") and hass.http is not None:

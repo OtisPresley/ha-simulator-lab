@@ -276,3 +276,41 @@ def test_frontend_card_js_valid_and_no_inline_handlers() -> None:
     ctx = quickjs.Context()
     ctx.eval("class HTMLElement {}; const customElements = { get: () => false, define: () => {} }; const window = {};")
     ctx.eval(src)
+
+
+@pytest.mark.asyncio
+async def test_device_registry_ha_2026_2_compat(tmp_path: Path) -> None:
+    """Ensure area assignment and removal work when async_get_device_by_identifier is absent."""
+    hass, mgr, floors, areas, ent_reg, _dev_reg = _make_manager(tmp_path)
+    legacy_dev_reg = MagicMock(spec=["async_update_device", "async_remove_device"])
+    stored_devices: list[SimpleNamespace] = []
+
+    def _fake_entries_for(_reg: object, entry_id: str) -> list[SimpleNamespace]:
+        return [d for d in stored_devices if entry_id in d.config_entries]
+
+    with (
+        patch("custom_components.ha_simulator_lab.virtual_devices.fr.async_get", return_value=floors),
+        patch("custom_components.ha_simulator_lab.virtual_devices.ar.async_get", return_value=areas),
+        patch("custom_components.ha_simulator_lab.virtual_devices.er.async_get", return_value=ent_reg),
+        patch("custom_components.ha_simulator_lab.virtual_devices.dr.async_get", return_value=legacy_dev_reg),
+        patch(
+            "custom_components.ha_simulator_lab.virtual_devices.dr.async_entries_for_config_entry",
+            side_effect=_fake_entries_for,
+            create=True,
+        ),
+    ):
+        await mgr.async_load()
+        area = await mgr.async_create_room("Study")
+        rec = await mgr.async_add_device("light", "Study Lamp", area_id=area["area_id"])
+        stored_devices.append(
+            SimpleNamespace(
+                id="dev_legacy_1",
+                identifiers={("ha_simulator_lab", rec["id"])},
+                config_entries={"entry_test"},
+            )
+        )
+        mgr.apply_device_area(rec["id"])
+        legacy_dev_reg.async_update_device.assert_called_once_with("dev_legacy_1", area_id=area["area_id"])
+
+        await mgr.async_remove_device(rec["id"])
+        legacy_dev_reg.async_remove_device.assert_called_once_with("dev_legacy_1")

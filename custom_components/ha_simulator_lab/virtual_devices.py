@@ -191,10 +191,25 @@ class VirtualHomeManager:
         return sorted(out, key=lambda d: d.get("created_at", 0))
 
     def _get_device_entry(self, dev_reg: Any, device_id: str) -> Any:
-        """Look up a device registry entry using HA 2026+ single-entry API."""
-        return dev_reg.async_get_device_by_identifier(
-            (DOMAIN, device_id), self.entry.entry_id
-        )
+        """Look up a device registry entry across HA 2026.2+ and 2026.8+."""
+        identifier = (DOMAIN, device_id)
+        by_ident = getattr(dev_reg, "async_get_device_by_identifier", None)
+        if callable(by_ident):
+            return by_ident(identifier, self.entry.entry_id)
+        entries_for = getattr(dr, "async_entries_for_config_entry", None)
+        if callable(entries_for):
+            for dev in entries_for(dev_reg, self.entry.entry_id):
+                if identifier in getattr(dev, "identifiers", ()):
+                    return dev
+        return None
+
+    def _device_owned_by_entry(self, device: Any) -> bool:
+        """Check single-entry (2026.8+) or set (2026.2.x) device ownership."""
+        entry_id = self.entry.entry_id
+        single = getattr(device, "config_entry_id", None)
+        if single is not None:
+            return single == entry_id
+        return entry_id in getattr(device, "config_entries", ())
 
     @callback
     def apply_device_area(self, device_id: str) -> None:
@@ -557,7 +572,7 @@ class VirtualHomeManager:
         dev_reg = dr.async_get(self.hass)
         if dev_reg is not None:
             device = self._get_device_entry(dev_reg, device_id)
-            if device is not None and device.config_entry_id == self.entry.entry_id:
+            if device is not None and self._device_owned_by_entry(device):
                 dev_reg.async_remove_device(device.id)
 
         return {"deleted": device_id, "entity_id": entity_id}
