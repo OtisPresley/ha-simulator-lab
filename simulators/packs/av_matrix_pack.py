@@ -842,6 +842,15 @@ class AvMatrixSimulatorPack(BaseSimulatorPack):
 
         if device_id in self._c4_instances:
             _tr, proto, state = self._c4_instances[device_id]
+            if patch.get("reset"):
+                ep.online = True
+                state.power_save = False
+                state.last_seq = None
+                old_names = {k: v.get("name", f"Zone {k}") for k, v in state.zones.items()}
+                state.zones = _build_zones(state.zone_count, prefix="Zone", default_vol=25)
+                for k, zname in old_names.items():
+                    if k in state.zones:
+                        state.zones[k]["name"] = zname
             if "power_save" in patch:
                 state.power_save = bool(patch["power_save"])
             if "strict_seq_drop" in patch:
@@ -858,6 +867,14 @@ class AvMatrixSimulatorPack(BaseSimulatorPack):
             state.sync_state()
         elif device_id in self._ep_instances:
             _srv, estate = self._ep_instances[device_id]
+            if patch.get("reset"):
+                ep.online = True
+                estate.power_save = False
+                old_names = {k: v.get("name", f"DSP Zone {k}") for k, v in estate.zones.items()}
+                estate.zones = _build_zones(estate.zone_count, prefix="DSP Zone", default_vol=30)
+                for k, zname in old_names.items():
+                    if k in estate.zones:
+                        estate.zones[k]["name"] = zname
             if "power_save" in patch:
                 estate.power_save = bool(patch["power_save"])
             if isinstance(patch.get("zone"), dict) and "channel" in patch["zone"]:

@@ -32,9 +32,10 @@ from .const import (
     SIDEBAR_TITLE,
     SIDEBAR_URL_PATH,
 )
+from .device_presence_sim import DevicePresenceSimulator
 from .household_sim import HouseholdActivitySimulator
 from .virtual_devices import VirtualHomeManager
-from .websocket_api import async_register_websocket_commands
+from .websocket_api import _async_orch_request, async_register_websocket_commands
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -202,6 +203,32 @@ def _register_admin_services(hass: HomeAssistant) -> None:
     domain_data["_services_registered"] = True
 
 
+async def _async_sync_orchestrator_client_online(
+    hass: HomeAssistant,
+    orchestrator_url: str,
+    mac: str,
+    ip: str,
+    online: bool,
+) -> None:
+    if not orchestrator_url:
+        return
+    try:
+        status, state_data = await _async_orch_request(hass, orchestrator_url, "GET", "/api/state")
+        if status >= 400 or not isinstance(state_data, dict):
+            return
+        for dev in state_data.get("devices", []):
+            if dev.get("pack_id") == "unifi" and dev.get("device_id"):
+                await _async_orch_request(
+                    hass,
+                    orchestrator_url,
+                    "PATCH",
+                    f"/api/devices/{dev['device_id']}",
+                    {"client_state": {"mac": mac, "ip": ip, "online": online}},
+                )
+    except Exception as err:
+        _LOGGER.debug("Could not sync client %s online=%s to orchestrator: %s", mac, online, err)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up HA Simulator Lab from a config entry."""
     cfg = {**entry.data, **entry.options}
@@ -216,9 +243,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     household_sim = HouseholdActivitySimulator(hass, virtual_manager)
 
+    async def _sync_cb(mac: str, ip: str, online: bool) -> None:
+        await _async_sync_orchestrator_client_online(hass, orchestrator_url, mac, ip, online)
+
+    presence_sim = DevicePresenceSimulator(
+        hass,
+        virtual_manager,
+        sync_client_online=_sync_cb if orchestrator_url else None,
+    )
+
     @callback
     def _on_ha_stop(_event: Any) -> None:
         household_sim.async_stop()
+        presence_sim.async_stop()
 
     unsub_stop = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_ha_stop)
 
@@ -226,6 +263,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     domain_data[entry.entry_id] = {
         "virtual_manager": virtual_manager,
         "household_sim": household_sim,
+        "presence_sim": presence_sim,
         "orchestrator_url": orchestrator_url,
         "unsub_stop": unsub_stop,
     }
@@ -255,6 +293,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if isinstance(removed, dict):
             if "household_sim" in removed:
                 removed["household_sim"].async_stop()
+            if "presence_sim" in removed:
+                removed["presence_sim"].async_stop()
             unsub_stop = removed.get("unsub_stop")
             if callable(unsub_stop):
                 unsub_stop()

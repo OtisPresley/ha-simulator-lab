@@ -314,3 +314,148 @@ async def test_device_registry_ha_2026_2_compat(tmp_path: Path) -> None:
 
         await mgr.async_remove_device(rec["id"])
         legacy_dev_reg.async_remove_device.assert_called_once_with("dev_legacy_1")
+
+
+@pytest.mark.asyncio
+async def test_device_presence_sim_battery_sleep_and_mobile_away(tmp_path: Path) -> None:
+    from custom_components.ha_simulator_lab.device_presence_sim import DevicePresenceSimulator
+    from custom_components.ha_simulator_lab.device_tracker import SimulatorMobilePresenceTracker
+    from custom_components.ha_simulator_lab.sensor import (
+        SimulatorBatteryPresenceSensor,
+        SimulatorMobilePresenceSensor,
+    )
+    from custom_components.ha_simulator_lab.websocket_api import (
+        ws_orchestrator_action,
+        ws_update_battery_sleep,
+        ws_update_mobile_presence,
+    )
+
+    hass, mgr, floors, areas, ent_reg, dev_reg = _make_manager(tmp_path)
+    sync_calls: list[tuple[str, str, bool]] = []
+
+    async def _mock_sync(mac: str, ip: str, online: bool) -> None:
+        sync_calls.append((mac, ip, online))
+
+    with (
+        patch("custom_components.ha_simulator_lab.virtual_devices.fr.async_get", return_value=floors),
+        patch("custom_components.ha_simulator_lab.virtual_devices.ar.async_get", return_value=areas),
+        patch("custom_components.ha_simulator_lab.virtual_devices.er.async_get", return_value=ent_reg),
+        patch("custom_components.ha_simulator_lab.virtual_devices.dr.async_get", return_value=dev_reg),
+    ):
+        await mgr.async_load()
+        sim = DevicePresenceSimulator(hass, mgr, sync_client_online=_mock_sync)
+
+        bat_mac = "02:00:00:00:02:04"
+        mob_mac = "02:00:00:00:02:02"
+        bat_sensor = SimulatorBatteryPresenceSensor(sim, bat_mac)
+        bat_sensor.entity_id = "sensor.lab_door_lock_battery"
+        mob_wifi = SimulatorMobilePresenceSensor(sim, mob_mac, "wi_fi_connection")
+        mob_wifi.entity_id = "sensor.lab_phone_wifi"
+        mob_net = SimulatorMobilePresenceSensor(sim, mob_mac, "network_type")
+        mob_net.entity_id = "sensor.lab_phone_net"
+        mob_gps = SimulatorMobilePresenceTracker(sim, mob_mac)
+        mob_gps.hass = hass
+        mob_gps.entity_id = "device_tracker.lab_phone"
+
+        assert "location_name" not in SimulatorMobilePresenceTracker.__dict__
+        assert "battery_level" not in SimulatorMobilePresenceTracker.__dict__
+        assert mob_wifi.native_value == "LabWiFi"
+        home_lat = mob_gps.latitude
+
+        # Battery sleep
+        await sim.async_set_battery_sleep(bat_mac, True)
+        assert bat_sensor.extra_state_attributes["power_state"] == "asleep"
+        assert sync_calls[-1] == (bat_mac, "10.250.2.53", False)
+
+        # Mobile away/home
+        await sim.async_set_mobile_away(mob_mac, True)
+        assert mob_wifi.native_value == "<not connected>"
+        assert mob_net.native_value == "cellular"
+        assert mob_gps.latitude != home_lat
+        assert sync_calls[-1] == (mob_mac, "10.250.1.51", False)
+
+        await sim.async_set_mobile_away(mob_mac, False)
+        assert mob_wifi.native_value == "LabWiFi"
+        assert mob_gps.latitude == home_lat
+        sim.async_stop()
+
+        # Save a snapshot for load_snapshot WS proxy test
+        snap = await mgr.async_save_snapshot(
+            {
+                "id": "snap_test_snmp",
+                "name": "Test SNMP",
+                "protocol": "snmp",
+                "payload": {"oids": {"1.3.6.1.2.1.1.5.0": "SnapSwitch"}},
+            }
+        )
+
+        # WS routes
+        hass.data = {
+            "ha_simulator_lab": {
+                "entry_test": {
+                    "virtual_manager": mgr,
+                    "household_sim": MagicMock(),
+                    "presence_sim": sim,
+                    "orchestrator_url": "http://172.29.0.5:8099",
+                }
+            }
+        }
+        conn = MagicMock()
+        await ws_update_battery_sleep(
+            hass,
+            conn,
+            {"id": 10, "type": "ha_simulator_lab/update_battery_sleep", "mac": bat_mac, "asleep": False},
+        )
+        assert conn.send_result.call_args.args[1]["sleeping_count"] == 0
+
+        await ws_update_mobile_presence(
+            hass,
+            conn,
+            {"id": 11, "type": "ha_simulator_lab/update_mobile_presence", "mac": mob_mac, "away": True},
+        )
+        assert conn.send_result.call_args.args[1]["away_count"] == 1
+
+        with patch(
+            "custom_components.ha_simulator_lab.websocket_api._async_orch_request",
+            new=AsyncMock(return_value=(200, {"ok": True})),
+        ) as mock_req:
+            await ws_orchestrator_action(
+                hass,
+                conn,
+                {
+                    "id": 12,
+                    "type": "ha_simulator_lab/orchestrator_action",
+                    "action": "run_scenario",
+                    "payload": {"scenario_id": "reset_all"},
+                },
+            )
+            assert mock_req.call_args.args[2:4] == ("POST", "/api/scenarios/run")
+
+            await ws_orchestrator_action(
+                hass,
+                conn,
+                {
+                    "id": 13,
+                    "type": "ha_simulator_lab/orchestrator_action",
+                    "action": "ipam_preview",
+                    "payload": {"pack_id": "snmp"},
+                },
+            )
+            assert mock_req.call_args.args[2:4] == ("POST", "/api/ipam/preview")
+
+            await ws_orchestrator_action(
+                hass,
+                conn,
+                {
+                    "id": 14,
+                    "type": "ha_simulator_lab/orchestrator_action",
+                    "action": "load_snapshot",
+                    "pack_id": "snmp",
+                    "payload": {"snapshot_id": snap["id"]},
+                },
+            )
+            assert mock_req.call_args.args[2:5] == (
+                "POST",
+                "/api/snapshots/snmp",
+                {"oids": {"1.3.6.1.2.1.1.5.0": "SnapSwitch"}},
+            )

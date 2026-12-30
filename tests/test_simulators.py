@@ -507,7 +507,7 @@ async def test_snmp_v3_snmprec_poe_coupling_and_fault_drop() -> None:
             ContextData(),
             ObjectType(ObjectIdentity("1.3.6.1.2.1.105.1.1.1.3.1.1"), Integer32(2)),
         )
-        assert ep.state["poe_used_w"] <= before_poe
+        assert ep.state["poe_used_w"] < before_poe
 
         # Fault injection: CPU, temp, ARP/FDB inject + remove
         await pack.update_device(
@@ -701,3 +701,292 @@ async def test_unifi_https_proxy_wss_and_mesh_cascade() -> None:
         assert [c["mac"] for c in sta["data"]] == ["02:00:00:00:02:04"]
     finally:
         await pack.stop()
+
+
+def test_ping_responder_manager_lifecycle() -> None:
+    from simulators.base import PingResponderManager
+
+    with patch("simulators.base.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=0, stderr="")
+        mgr = PingResponderManager(enabled=True, iface="sim_lan_test", lab_subnet="172.29.0.0/24")
+        mgr._ip_cmd = "/sbin/ip"
+        mgr._iptables_cmd = "/sbin/iptables"
+
+        assert mgr.set_ip_online("10.250.1.50", True) is True
+        # Lab subnet (172.29.0.x) and loopback must be excluded
+        assert mgr.set_ip_online("172.29.0.10", True) is False
+        assert mgr.set_ip_online("127.0.0.1", True) is False
+        assert mgr.active_ips == {"10.250.1.50"}
+
+        res = mgr.reconcile({"10.250.1.51", "10.250.2.53", "172.29.0.5"})
+        assert res == {"added": 2, "removed": 1, "active": 2}
+        assert mgr.active_ips == {"10.250.1.51", "10.250.2.53"}
+
+        # Endpoint ICMP drop rule toggle
+        assert mgr.set_endpoint_icmp_drop("172.29.0.100", True) is True
+        assert mgr.set_endpoint_icmp_drop("172.29.0.100", False) is True
+        status = mgr.get_status()
+        assert status["enabled"] is True and status["active_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_cross_sim_cascade_and_snmp_set_event_bus(tmp_path: Path) -> None:
+    from pysnmp.hlapi.v3arch.asyncio import (
+        CommunityData,
+        ContextData,
+        Integer32,
+        ObjectIdentity,
+        ObjectType,
+        SnmpEngine,
+        UdpTransportTarget,
+        set_cmd,
+    )
+
+    from simulators.orchestrator import OrchestratorServer
+
+    orch = OrchestratorServer(
+        host="127.0.0.1",
+        port=0,
+        network_mode="port_multiplex",
+        bind_host="127.0.0.1",
+        persist_dir=str(tmp_path / "state"),
+        manage_ping=False,
+    )
+    await orch.start()
+    try:
+        # Enable UniFi and spawn SNMP switch, SNMP gateway, and UniFi controller
+        status, _ = await asyncio.to_thread(
+            _http_exchange, "127.0.0.1", orch.port, "POST", "/api/packs/unifi/enable"
+        )
+        assert status == 200
+        _, sw_ep = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "snmp", "template_id": "managed_switch_24p", "name": "Core Switch"},
+        )
+        _, gw_ep = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "snmp", "template_id": "network_gateway", "name": "Lab Gateway"},
+        )
+        _, u_ep = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "unifi", "template_id": "unifi_controller", "name": "Lab UniFi"},
+        )
+
+        # Initial reconciliation populates PingResponder & ARP/FDB for all 3 APs + 6 clients
+        assert len(orch.ping_responder.active_ips) == 9
+        sw_mib = orch._snmp_pack().get_mib(sw_ep["device_id"])
+        gw_mib = orch._snmp_pack().get_mib(gw_ep["device_id"])
+        assert "02:00:00:00:01:01" in sw_mib.get_port_macs(1)
+        assert "02:00:00:00:02:01" in sw_mib.get_port_macs(1)
+        assert "02:00:00:00:02:05" in sw_mib.get_port_macs(1)  # mesh child client
+        assert (1, 3, 6, 1, 2, 1, 4, 22, 1, 3, 1, 10, 250, 1, 10) in gw_mib.store
+
+        # Disable PoE on switch port 1 -> cascades Lab AP Main + mesh child Garage + 4 clients
+        status, _ = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "PATCH",
+            f"/api/devices/{sw_ep['device_id']}",
+            {"port": {"if_index": 1, "poe_enabled": False}},
+        )
+        assert status == 200
+        ctrl = orch._unifi_pack().get_controller_state(u_ep["device_id"])
+        dev_states = {d["mac"]: d["state"] for d in ctrl.get_devices()}
+        assert dev_states["02:00:00:00:01:01"] == 0
+        assert dev_states["02:00:00:00:01:03"] == 0
+        assert dev_states["02:00:00:00:01:02"] == 1
+        # Only AP Upstairs clients (02:03, 02:04) stay active
+        assert {c["mac"] for c in ctrl.get_active_clients()} == {
+            "02:00:00:00:02:03",
+            "02:00:00:00:02:04",
+        }
+        # ARP/FDB purged & ICMP detached for dropped APs/clients
+        assert "02:00:00:00:01:01" not in sw_mib.get_port_macs(1)
+        assert "02:00:00:00:02:01" not in sw_mib.get_port_macs(1)
+        assert (1, 3, 6, 1, 2, 1, 4, 22, 1, 3, 1, 10, 250, 1, 10) not in gw_mib.store
+        assert "10.250.1.10" not in orch.ping_responder.active_ips
+        assert "10.250.1.50" not in orch.ping_responder.active_ips
+        assert "10.250.1.11" in orch.ping_responder.active_ips
+        assert "10.250.1.52" in orch.ping_responder.active_ips
+
+        # Re-enable PoE on port 1 via REAL wire-level SNMPv2c SET
+        cli_eng = SnmpEngine()
+        target = await UdpTransportTarget.create(("127.0.0.1", sw_ep["port"]), timeout=2, retries=0)
+        err_ind, err_stat, _, _ = await set_cmd(
+            cli_eng,
+            CommunityData("public"),
+            target,
+            ContextData(),
+            ObjectType(ObjectIdentity("1.3.6.1.2.1.105.1.1.1.3.1.1"), Integer32(1)),
+        )
+        assert not err_ind and not err_stat
+        await orch.flush_coupling()
+
+        dev_states = {d["mac"]: d["state"] for d in ctrl.get_devices()}
+        assert dev_states["02:00:00:00:01:01"] == 1
+        assert dev_states["02:00:00:00:01:03"] == 1
+        assert len(ctrl.get_active_clients()) == 6
+        assert len(orch.ping_responder.active_ips) == 9
+        assert "02:00:00:00:01:01" in sw_mib.get_port_macs(1)
+        assert (1, 3, 6, 1, 2, 1, 4, 22, 1, 3, 1, 10, 250, 1, 10) in gw_mib.store
+    finally:
+        await orch.stop()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_chaos_engines_ipam_preview_and_scenarios(tmp_path: Path) -> None:
+    from simulators.orchestrator import OrchestratorServer
+
+    orch = OrchestratorServer(
+        host="127.0.0.1",
+        port=0,
+        network_mode="port_multiplex",
+        bind_host="127.0.0.1",
+        persist_dir=str(tmp_path / "state"),
+        manage_ping=False,
+    )
+    await orch.start()
+    try:
+        await asyncio.to_thread(_http_exchange, "127.0.0.1", orch.port, "POST", "/api/packs/unifi/enable")
+        await asyncio.to_thread(_http_exchange, "127.0.0.1", orch.port, "POST", "/api/packs/av_matrix/enable")
+        _, sw_ep = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "snmp", "template_id": "managed_switch_8p", "name": "Edge Switch"},
+        )
+        await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "snmp", "template_id": "network_gateway", "name": "Edge GW"},
+        )
+        await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "unifi", "template_id": "unifi_controller", "name": "Edge UniFi"},
+        )
+        _, av_ep = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "av_matrix", "template_id": "c4_8zone_amp", "name": "Edge C4"},
+        )
+
+        # 1. Auto-Roam moves client & syncs switch FDB
+        status, roam_res = await asyncio.to_thread(
+            _http_exchange, "127.0.0.1", orch.port, "POST", "/api/auto-roam/trigger", {"count": 1}
+        )
+        assert status == 200 and len(roam_res["roamed"]) == 1
+        assert roam_res["status"]["roam_count"] == 1
+
+        # 2. Auto-Outage takes target offline & disabling restores it
+        await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/auto-outage",
+            {"enabled": True, "scope": "clients", "count": 1},
+        )
+        status, out_res = await asyncio.to_thread(
+            _http_exchange, "127.0.0.1", orch.port, "POST", "/api/auto-outage/trigger", {"count": 1}
+        )
+        assert status == 200 and len(out_res["outaged"]) == 1
+        status, disabled_out = await asyncio.to_thread(
+            _http_exchange, "127.0.0.1", orch.port, "POST", "/api/auto-outage", {"enabled": False}
+        )
+        assert status == 200 and disabled_out["active_outages"] == []
+
+        # 3. Telemetry drift updates CPU & temp
+        status, tel_res = await asyncio.to_thread(
+            _http_exchange, "127.0.0.1", orch.port, "POST", "/api/telemetry-sim/trigger", {}
+        )
+        assert status == 200 and tel_res["status"]["ticks"] == 1 and len(tel_res["updated"]) == 2
+
+        # 4. Port error/flap stress increments error counters & restores port
+        status, ps_res = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/port-stress",
+            {"device_id": sw_ep["device_id"], "if_index": 3, "mode": "both", "error_burst": 40},
+        )
+        assert status == 200
+        status, ps_tick = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/port-stress/trigger",
+            {"down_window": 0.05},
+        )
+        assert status == 200 and ps_tick["ok"] is True
+        sw_mib = orch._snmp_pack().get_mib(sw_ep["device_id"])
+        port3 = next(p for p in sw_mib.get_ports_summary() if p["if_index"] == 3)
+        assert port3["in_errors"] >= 40 and port3["oper_up"] is True
+
+        # 5. IPAM preview returns synthetic 02: MAC & valid port/IP
+        status, prev_snmp = await asyncio.to_thread(
+            _http_exchange, "127.0.0.1", orch.port, "POST", "/api/ipam/preview", {"pack_id": "snmp"}
+        )
+        assert status == 200 and prev_snmp["suggested_mac"].startswith("02:")
+        assert prev_snmp["suggested_port"] >= 11610
+        status, prev_cli = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/ipam/preview",
+            {"pack_id": "unifi_client", "is_guest": True},
+        )
+        assert status == 200 and prev_cli["suggested_host"].startswith("10.250.2.")
+
+        # 6. All 7 1-click scenarios
+        for sc_id in (
+            "poe_cut_main_ap",
+            "restore_main_ap",
+            "wan_gateway_outage",
+            "high_switch_thermal_load",
+            "av_party_mode",
+            "av_all_zones_off",
+            "reset_all",
+        ):
+            status, sc_res = await asyncio.to_thread(
+                _http_exchange,
+                "127.0.0.1",
+                orch.port,
+                "POST",
+                "/api/scenarios/run",
+                {"scenario_id": sc_id},
+            )
+            assert status == 200 and sc_res["scenario"] == sc_id
+
+        av_dev = orch._av_pack()._devices[av_ep["device_id"]]
+        assert av_dev.state["active_zones"] == 0
+        assert len(orch.ping_responder.active_ips) == 9
+    finally:
+        await orch.stop()

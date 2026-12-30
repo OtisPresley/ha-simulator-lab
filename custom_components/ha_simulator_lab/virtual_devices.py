@@ -768,6 +768,24 @@ class VirtualHomeManager:
         await self._async_save()
         return copy.deepcopy(meta)
 
+    async def async_read_snapshot_payload(self, snapshot_id: str) -> tuple[dict[str, Any], Any]:
+        """Load snapshot metadata and JSON payload from storage inside an executor."""
+        raw_id = self._validate_snapshot_id(snapshot_id)
+        meta = self._snapshots.get(raw_id)
+        if meta is None:
+            raise KeyError(f"Unknown snapshot: {raw_id}")
+        base_dir_raw = self.hass.config.path(".storage", DOMAIN, "snapshots")
+
+        def _read_file() -> Any:
+            snap_path = self._resolve_snapshot_path(base_dir_raw, raw_id)
+            if not os.path.isfile(snap_path):
+                raise FileNotFoundError(f"Snapshot payload file missing: {raw_id}")
+            with open(snap_path, encoding="utf-8") as fh:
+                return json.load(fh)
+
+        payload = await self.hass.async_add_executor_job(_read_file)
+        return copy.deepcopy(meta), payload
+
     async def async_remove_snapshot(self, snapshot_id: str) -> dict[str, Any]:
         """Remove snapshot metadata and delete its stored payload file."""
         raw_id = self._validate_snapshot_id(snapshot_id)

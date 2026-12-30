@@ -222,6 +222,58 @@ class NetworkAllocator:
                 return candidate
         raise RuntimeError("Isolated IPAM pool exhausted")
 
+    def preview_next(
+        self,
+        protocol_key: str,
+        *,
+        transport: str = "tcp",
+        preferred_port: int | None = None,
+        preferred_host: str | None = None,
+    ) -> dict[str, Any]:
+        """Preview the next host/port allocation without reserving it."""
+        proto_norm = protocol_key.strip().lower()
+        tx = transport.strip().lower()
+        if self.mode == "isolated_ipam":
+            host = self._allocate_ip(preferred_host)
+            port = (
+                int(preferred_port)
+                if preferred_port is not None
+                else STANDARD_PORTS.get(proto_norm, 18000)
+            )
+            net = ipaddress.IPv4Network(
+                f"{ipaddress.IPv4Address(self.pool_start)}/{self.prefix_len}", strict=False
+            )
+            return {
+                "network_mode": self.mode,
+                "host": host,
+                "port": port,
+                "subnet": str(net),
+            }
+
+        host = preferred_host or self.bind_host
+        base_port = (
+            int(preferred_port)
+            if preferred_port is not None
+            else MULTIPLEX_BASE_PORTS.get(proto_norm, 19500)
+        )
+        if base_port == 0:
+            chosen_port = 0
+        else:
+            chosen_port = base_port
+            while chosen_port < 65535:
+                key = (host, chosen_port, tx)
+                if key not in self._used_ports and _port_is_free(host, chosen_port, tx):
+                    break
+                chosen_port += 1
+            else:
+                raise RuntimeError(f"No free {tx.upper()} ports left for {proto_norm}")
+        return {
+            "network_mode": self.mode,
+            "host": host,
+            "port": chosen_port,
+            "subnet": None,
+        }
+
     def release(self, allocation_id: str) -> None:
         """Release a previously allocated host/port."""
         alloc = self._allocations.pop(allocation_id, None)
@@ -236,6 +288,131 @@ class NetworkAllocator:
 
     def list_allocations(self) -> list[dict[str, Any]]:
         return [asdict(a) for a in self._allocations.values()]
+
+
+class PingResponderManager:
+    """Manages /32 IPv4 addresses on a Linux dummy interface for real ICMP replies/timeouts."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        iface: str = "sim_lan0",
+        lab_subnet: str = "172.29.0.0/24",
+        subnets: tuple[str, ...] = ("10.250.1.0/24", "10.250.2.0/24"),
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.iface = iface
+        self.subnets = tuple(subnets)
+        self._lab_net = ipaddress.IPv4Network(lab_subnet, strict=False)
+        self._ip_cmd = shutil.which("ip")
+        self._iptables_cmd = shutil.which("iptables")
+        self.active_ips: set[str] = set()
+        if self.enabled:
+            self._ensure_interface()
+
+    def _run_cmd(self, cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            _LOGGER.debug("Command %s failed: %s", cmd, err)
+            return None
+
+    def _ensure_interface(self) -> None:
+        if not self._ip_cmd:
+            return
+        res = self._run_cmd([self._ip_cmd, "link", "show", self.iface])
+        if res is None or res.returncode != 0:
+            self._run_cmd([self._ip_cmd, "link", "add", self.iface, "type", "dummy"])
+        self._run_cmd([self._ip_cmd, "link", "set", self.iface, "up"])
+
+    def _is_manageable_ip(self, ip_str: str | None) -> str | None:
+        if not ip_str:
+            return None
+        try:
+            ip_obj = ipaddress.IPv4Address(str(ip_str).strip())
+        except ValueError:
+            return None
+        if ip_obj.is_loopback or ip_obj.is_multicast or ip_obj.is_unspecified or ip_obj.is_link_local:
+            return None
+        if ip_obj in self._lab_net:
+            return None
+        return str(ip_obj)
+
+    def set_ip_online(self, ip_str: str | None, online: bool) -> bool:
+        """Attach or detach a /32 IPv4 address on the dummy interface."""
+        clean_ip = self._is_manageable_ip(ip_str)
+        if not clean_ip:
+            return False
+        if online:
+            if clean_ip in self.active_ips:
+                return True
+            if self.enabled and self._ip_cmd:
+                res = self._run_cmd(
+                    [self._ip_cmd, "addr", "add", f"{clean_ip}/32", "dev", self.iface]
+                )
+                if res is None or (res.returncode != 0 and "File exists" not in (res.stderr or "")):
+                    return False
+            self.active_ips.add(clean_ip)
+            return True
+
+        if clean_ip not in self.active_ips and not self.enabled:
+            return False
+        if self.enabled and self._ip_cmd:
+            self._run_cmd([self._ip_cmd, "addr", "del", f"{clean_ip}/32", "dev", self.iface])
+        self.active_ips.discard(clean_ip)
+        return True
+
+    def reconcile(self, online_ips: set[str]) -> dict[str, int]:
+        """Reconcile active dummy IPs to match the target set of online IPv4 addresses."""
+        target: set[str] = set()
+        for ip_s in online_ips:
+            clean = self._is_manageable_ip(ip_s)
+            if clean:
+                target.add(clean)
+        added = 0
+        removed = 0
+        for ip_s in sorted(target - self.active_ips):
+            if self.set_ip_online(ip_s, True):
+                added += 1
+        for ip_s in sorted(self.active_ips - target):
+            if self.set_ip_online(ip_s, False):
+                removed += 1
+        return {"added": added, "removed": removed, "active": len(self.active_ips)}
+
+    def set_endpoint_icmp_drop(self, ip_str: str | None, drop: bool) -> bool:
+        """Toggle iptables DROP rule for ICMP echo requests destined to an endpoint IP."""
+        if not self.enabled or not self._iptables_cmd or not ip_str:
+            return False
+        try:
+            clean_ip = str(ipaddress.IPv4Address(str(ip_str).strip()))
+        except ValueError:
+            return False
+        rule = ["-d", clean_ip, "-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"]
+        check = self._run_cmd([self._iptables_cmd, "-C", "INPUT", *rule])
+        exists = check is not None and check.returncode == 0
+        if drop and not exists:
+            res = self._run_cmd([self._iptables_cmd, "-A", "INPUT", *rule])
+            return res is not None and res.returncode == 0
+        if not drop and exists:
+            res = self._run_cmd([self._iptables_cmd, "-D", "INPUT", *rule])
+            return res is not None and res.returncode == 0
+        return True
+
+    def get_status(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "interface": self.iface,
+            "active_count": len(self.active_ips),
+            "active_ips": sorted(self.active_ips),
+            "subnets": list(self.subnets),
+        }
 
 
 class BaseSimulatorPack(ABC):

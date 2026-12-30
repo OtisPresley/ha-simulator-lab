@@ -26,6 +26,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -292,9 +293,16 @@ def _default_unifi_data() -> dict[str, Any]:
 
 
 class _UniFiControllerState:
-    def __init__(self, endpoint: SimulatedEndpoint, data: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        endpoint: SimulatedEndpoint,
+        data: dict[str, Any],
+        *,
+        on_state_change: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> None:
         self.endpoint = endpoint
         self.data = data
+        self.on_state_change = on_state_change
         self.boot_time = time.time()
         self.site_id = _SITE_ID
         self.offline_aps: set[str] = set()
@@ -370,12 +378,19 @@ class _UniFiControllerState:
         return out
 
     def get_all_users(self) -> list[dict[str, Any]]:
+        offline_aps = self.get_effective_offline_aps()
         out: list[dict[str, Any]] = []
         for raw in self.data.get("clients", []):
             mac = str(raw.get("mac") or "").lower()
+            ap_mac = str(raw.get("ap_mac") or "").lower()
             user = copy.deepcopy(raw)
             user["site_id"] = self.site_id
             user["blocked"] = mac in self.blocked_macs
+            user["online"] = (
+                mac not in self.offline_clients
+                and mac not in self.blocked_macs
+                and (bool(raw.get("is_wired")) or ap_mac not in offline_aps)
+            )
             out.append(user)
         return out
 
@@ -430,6 +445,10 @@ class _UniFiControllerState:
             }
         )
 
+    def _emit_state_change(self, action: str, payload: dict[str, Any], *, notify: bool = True) -> None:
+        if notify and self.on_state_change is not None:
+            self.on_state_change(action, payload)
+
     def handle_stamgr_cmd(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         cmd = str(payload.get("cmd") or "")
         mac = str(payload.get("mac") or "").lower()
@@ -437,10 +456,12 @@ class _UniFiControllerState:
             self.blocked_macs.add(mac)
             self.sync_state()
             self.broadcast_ws_event("sta:sync", [{"mac": mac, "blocked": True}])
+            self._emit_state_change("client_state", {"mac": mac, "online": False})
         elif cmd == "unblock-sta" and mac:
             self.blocked_macs.discard(mac)
             self.sync_state()
             self.broadcast_ws_event("sta:sync", [{"mac": mac, "blocked": False}])
+            self._emit_state_change("client_state", {"mac": mac, "online": mac not in self.offline_clients})
         elif cmd == "kick-sta" and mac:
             self.broadcast_ws_event("sta:sync", [{"mac": mac, "kicked": True}])
         return []
@@ -452,7 +473,9 @@ class _UniFiControllerState:
             self.broadcast_ws_event("device:sync", [{"mac": mac, "cmd": cmd}])
         return []
 
-    def apply_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def apply_action(
+        self, action: str, payload: dict[str, Any], *, notify: bool = True
+    ) -> dict[str, Any]:
         if action == "roam":
             mac = str(payload.get("mac") or "").lower()
             ap_mac = str(payload.get("ap_mac") or "").lower()
@@ -468,6 +491,8 @@ class _UniFiControllerState:
                     self.broadcast_ws_event("sta:sync", [copy.deepcopy(sta)])
                     break
             self.sync_state()
+            if updated:
+                self._emit_state_change("roam", payload, notify=notify)
             return {"updated": updated}
         if action in ("client-state", "client_state"):
             mac = str(payload.get("mac") or "").lower()
@@ -476,13 +501,21 @@ class _UniFiControllerState:
                     self.offline_clients.discard(mac)
                 else:
                     self.offline_clients.add(mac)
-            if "is_wired" in payload:
+            if "is_wired" in payload or "sw_port" in payload or "ap_mac" in payload or "vlan" in payload:
                 for sta in self.data.get("clients", []):
                     if str(sta.get("mac") or "").lower() == mac:
-                        sta["is_wired"] = bool(payload["is_wired"])
+                        if "is_wired" in payload:
+                            sta["is_wired"] = bool(payload["is_wired"])
+                        if "sw_port" in payload:
+                            sta["sw_port"] = int(payload["sw_port"])
+                        if "ap_mac" in payload:
+                            sta["ap_mac"] = str(payload["ap_mac"]).lower()
+                        if "vlan" in payload:
+                            sta["vlan"] = int(payload["vlan"])
                         break
             self.sync_state()
             self.broadcast_ws_event("sta:sync", [{"mac": mac, "online": mac not in self.offline_clients}])
+            self._emit_state_change("client_state", payload, notify=notify)
             return {"ok": True, "mac": mac, "online": mac not in self.offline_clients}
         if action in ("ap-state", "ap_state"):
             mac = str(payload.get("mac") or "").lower()
@@ -492,6 +525,27 @@ class _UniFiControllerState:
                 self.offline_aps.add(mac)
             self.sync_state()
             self.broadcast_ws_event("device:sync", [{"mac": mac, "online": mac not in self.offline_aps}])
+            self._emit_state_change("ap_state", payload, notify=notify)
+            return {"ok": True, "mac": mac, "offline_aps": sorted(self.get_effective_offline_aps())}
+        if action in ("update-ap", "update_ap"):
+            mac = str(payload.get("mac") or "").lower()
+            for dev in self.data.get("devices", []):
+                if str(dev.get("mac") or "").lower() == mac:
+                    if payload.get("name"):
+                        dev["name"] = str(payload["name"])
+                    if payload.get("ip"):
+                        dev["ip"] = str(payload["ip"])
+                    if isinstance(payload.get("uplink"), dict):
+                        dev["uplink"] = copy.deepcopy(payload["uplink"])
+                    break
+            if "online" in payload:
+                if payload["online"]:
+                    self.offline_aps.discard(mac)
+                else:
+                    self.offline_aps.add(mac)
+            self.sync_state()
+            self.broadcast_ws_event("device:sync", [{"mac": mac, "online": mac not in self.offline_aps}])
+            self._emit_state_change("update_ap", payload, notify=notify)
             return {"ok": True, "mac": mac, "offline_aps": sorted(self.get_effective_offline_aps())}
         if action in ("add-client", "add_client"):
             mac = str(payload.get("mac") or f"02:00:00:00:02:{len(self.data['clients']) + 1:02x}").lower()
@@ -506,9 +560,12 @@ class _UniFiControllerState:
                 "signal": int(payload.get("signal", -58)),
                 "vlan": int(payload.get("vlan", 10)),
             }
+            if payload.get("sw_port") is not None:
+                rec["sw_port"] = int(payload["sw_port"])
             self.data["clients"] = [c for c in self.data["clients"] if c["mac"].lower() != mac]
             self.data["clients"].append(rec)
             self.sync_state()
+            self._emit_state_change("add_client", rec, notify=notify)
             return {"ok": True, "client": rec}
         if action in ("remove-client", "remove_client"):
             mac = str(payload.get("mac") or "").lower()
@@ -516,6 +573,7 @@ class _UniFiControllerState:
             self.offline_clients.discard(mac)
             self.blocked_macs.discard(mac)
             self.sync_state()
+            self._emit_state_change("remove_client", {"mac": mac}, notify=notify)
             return {"ok": True, "removed": mac}
         if action in ("add-ap", "add_ap"):
             mac = str(payload.get("mac") or f"02:00:00:00:01:{len(self.data['devices']) + 1:02x}").lower()
@@ -535,12 +593,14 @@ class _UniFiControllerState:
             }
             self.data["devices"].append(rec)
             self.sync_state()
+            self._emit_state_change("add_ap", rec, notify=notify)
             return {"ok": True, "ap": rec}
         if action in ("remove-ap", "remove_ap"):
             mac = str(payload.get("mac") or "").lower()
             self.data["devices"] = [d for d in self.data["devices"] if d["mac"].lower() != mac]
             self.offline_aps.discard(mac)
             self.sync_state()
+            self._emit_state_change("remove_ap", {"mac": mac}, notify=notify)
             return {"ok": True, "removed": mac}
         if action == "reset":
             self.offline_aps.clear()
@@ -548,7 +608,9 @@ class _UniFiControllerState:
             self.blocked_macs.clear()
             self.disabled_wlans.clear()
             self.poe_overrides.clear()
+            self.endpoint.online = True
             self.sync_state()
+            self._emit_state_change("reset", {}, notify=notify)
             return {"ok": True, "reset": True}
         return {"ok": False, "error": f"Unknown action: {action}"}
 
@@ -822,9 +884,20 @@ class UniFiSimulatorPack(BaseSimulatorPack):
         }
     }
 
-    def __init__(self) -> None:
+    def __init__(self, on_state_change: Callable[[str, dict[str, Any]], None] | None = None) -> None:
         super().__init__()
+        self._on_state_change = on_state_change
         self._servers: dict[str, _UniFiServer] = {}
+
+    def set_state_change_callback(
+        self, cb: Callable[[str, dict[str, Any]], None] | None
+    ) -> None:
+        self._on_state_change = cb
+        for srv in self._servers.values():
+            srv.state.on_state_change = cb
+
+    def get_all_controllers(self) -> dict[str, _UniFiControllerState]:
+        return {dev_id: srv.state for dev_id, srv in self._servers.items()}
 
     async def start(self, allocator: NetworkAllocator, persist_dir: str | None = None) -> None:
         await super().start(allocator, persist_dir)
@@ -873,7 +946,7 @@ class UniFiSimulatorPack(BaseSimulatorPack):
             network_mode=alloc.network_mode,
             online=True,
         )
-        state = _UniFiControllerState(ep, data)
+        state = _UniFiControllerState(ep, data, on_state_change=self._on_state_change)
         srv = _UniFiServer(state, https_port=https_port)
         await srv.start()
         self._servers[dev_id] = srv
@@ -886,7 +959,16 @@ class UniFiSimulatorPack(BaseSimulatorPack):
             raise KeyError(f"Unknown UniFi device: {device_id}")
         if "online" in patch:
             srv.state.endpoint.online = bool(patch["online"])
-        for action_key in ("roam", "ap_state", "client_state", "add_client", "remove_client", "add_ap", "remove_ap"):
+        for action_key in (
+            "roam",
+            "ap_state",
+            "update_ap",
+            "client_state",
+            "add_client",
+            "remove_client",
+            "add_ap",
+            "remove_ap",
+        ):
             if isinstance(patch.get(action_key), dict):
                 srv.state.apply_action(action_key, patch[action_key])
         if patch.get("reset"):

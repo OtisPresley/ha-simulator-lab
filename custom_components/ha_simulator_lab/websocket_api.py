@@ -50,6 +50,8 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
         ws_export_profile,
         ws_import_profile,
         ws_update_household_sim,
+        ws_update_battery_sleep,
+        ws_update_mobile_presence,
         ws_clone_live_ha,
         ws_import_files,
         ws_remove_snapshot,
@@ -83,6 +85,12 @@ async def ws_get_state(
             "camera_scenes": list(CAMERA_SCENES),
             "default_ssid": vmgr.default_ssid,
             "household_sim": rt["household_sim"].get_status(),
+            "battery_sleep": (
+                rt["presence_sim"].get_battery_status() if rt.get("presence_sim") else None
+            ),
+            "mobile_presence": (
+                rt["presence_sim"].get_mobile_status() if rt.get("presence_sim") else None
+            ),
             "orchestrator_url": rt.get("orchestrator_url", ""),
             "snapshots": vmgr.list_snapshots(),
             "cloneable_domains": list(CLONEABLE_DOMAINS),
@@ -352,6 +360,71 @@ async def ws_update_household_sim(
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): f"{DOMAIN}/update_battery_sleep",
+        vol.Optional("enabled"): bool,
+        vol.Optional("interval_seconds"): vol.Coerce(int),
+        vol.Optional("sleep_count"): vol.Coerce(int),
+        vol.Optional("step_now", default=False): bool,
+        vol.Optional("mac"): str,
+        vol.Optional("asleep"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_update_battery_sleep(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    rt = _get_runtime(hass)
+    if not rt or not rt.get("presence_sim"):
+        connection.send_error(msg["id"], "not_configured", "Presence simulator is unavailable")
+        return
+    payload = {
+        k: v
+        for k, v in msg.items()
+        if k in ("enabled", "interval_seconds", "sleep_count", "step_now", "mac", "asleep")
+    }
+    try:
+        res = await rt["presence_sim"].async_configure_battery_sleep(payload)
+        connection.send_result(msg["id"], res)
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_input", str(err))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/update_mobile_presence",
+        vol.Optional("enabled"): bool,
+        vol.Optional("interval_seconds"): vol.Coerce(int),
+        vol.Optional("step_now", default=False): bool,
+        vol.Optional("mac"): str,
+        vol.Optional("away"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_update_mobile_presence(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    rt = _get_runtime(hass)
+    if not rt or not rt.get("presence_sim"):
+        connection.send_error(msg["id"], "not_configured", "Presence simulator is unavailable")
+        return
+    payload = {
+        k: v for k, v in msg.items() if k in ("enabled", "interval_seconds", "step_now", "mac", "away")
+    }
+    try:
+        res = await rt["presence_sim"].async_configure_mobile_presence(payload)
+        connection.send_result(msg["id"], res)
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_input", str(err))
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): f"{DOMAIN}/clone_live_ha",
         vol.Required("ha_url"): str,
         vol.Required("token"): str,
@@ -555,6 +628,14 @@ async def ws_orchestrator_status(
                 "network_mode": state_data.get("network_mode"),
                 "packs": state_data.get("packs", []),
                 "devices": state_data.get("devices", []),
+                "scenarios": state_data.get("scenarios", []),
+                "auto_roam": state_data.get("auto_roam"),
+                "auto_outage": state_data.get("auto_outage"),
+                "telemetry_sim": state_data.get("telemetry_sim"),
+                "port_stress": state_data.get("port_stress"),
+                "ping_responder": state_data.get("ping_responder"),
+                "ipam": state_data.get("ipam"),
+                "recent_events": state_data.get("recent_events", []),
             },
         )
     except (ValueError, RuntimeError) as err:
@@ -622,9 +703,54 @@ async def ws_orchestrator_action(
             if not _SAFE_ID_RE.match(device_id):
                 raise ValueError("Invalid device_id")
             status, body = await _async_orch_request(hass, orch_url, "DELETE", f"/api/devices/{device_id}")
+        elif action == "run_scenario":
+            status, body = await _async_orch_request(
+                hass, orch_url, "POST", "/api/scenarios/run", msg.get("payload") or {}
+            )
+        elif action == "ipam_preview":
+            status, body = await _async_orch_request(
+                hass, orch_url, "POST", "/api/ipam/preview", msg.get("payload") or {}
+            )
+        elif action == "reconcile":
+            status, body = await _async_orch_request(hass, orch_url, "POST", "/api/reconcile", {})
+        elif action in (
+            "auto_roam",
+            "auto_roam_trigger",
+            "auto_outage",
+            "auto_outage_trigger",
+            "telemetry_sim",
+            "telemetry_sim_trigger",
+            "port_stress",
+            "port_stress_trigger",
+        ):
+            route_map = {
+                "auto_roam": "/api/auto-roam",
+                "auto_roam_trigger": "/api/auto-roam/trigger",
+                "auto_outage": "/api/auto-outage",
+                "auto_outage_trigger": "/api/auto-outage/trigger",
+                "telemetry_sim": "/api/telemetry-sim",
+                "telemetry_sim_trigger": "/api/telemetry-sim/trigger",
+                "port_stress": "/api/port-stress",
+                "port_stress_trigger": "/api/port-stress/trigger",
+            }
+            status, body = await _async_orch_request(
+                hass, orch_url, "POST", route_map[action], msg.get("payload") or {}
+            )
+        elif action == "load_snapshot":
+            if not _SAFE_ID_RE.match(pack_id):
+                raise ValueError("Invalid pack_id")
+            req_payload = msg.get("payload") or {}
+            snapshot_id = str(req_payload.get("snapshot_id") or "").strip()
+            if not snapshot_id:
+                raise ValueError("Missing snapshot_id")
+            _meta, snap_data = await rt["virtual_manager"].async_read_snapshot_payload(snapshot_id)
+            snap_body = snap_data if isinstance(snap_data, dict) else {"data": snap_data}
+            status, body = await _async_orch_request(
+                hass, orch_url, "POST", f"/api/snapshots/{pack_id}", snap_body
+            )
         else:
             raise ValueError(f"Unsupported orchestrator action: {action}")
-    except ValueError as err:
+    except (ValueError, KeyError, FileNotFoundError) as err:
         connection.send_error(msg["id"], "invalid_input", str(err))
         return
     except RuntimeError as err:

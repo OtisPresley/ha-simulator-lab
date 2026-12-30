@@ -361,6 +361,7 @@ class SnmpMibStore:
         self.endpoint = endpoint
         self.on_port_change = on_port_change
         self.boot_mono = time.monotonic()
+        self._initial_oids: dict[tuple[int, ...], tuple[str, Any]] = dict(initial_oids)
         self.store: dict[tuple[int, ...], tuple[str, Any]] = dict(initial_oids)
         self.keys: list[tuple[int, ...]] = sorted(self.store.keys())
         self.base_uptime = int(self.store.get(OID_SYS_UPTIME, ("67", 100000))[1])
@@ -450,8 +451,8 @@ class SnmpMibStore:
                 poe_up = self._is_port_poe_enabled(if_idx)
                 self.on_port_change(self.endpoint.device_id, if_idx, admin_up, poe_up)
         # Cascade 2: pethPsePortAdminEnable -> detection status, mW draw & chassis budget
-        elif len(oid_t) == 12 and oid_t[:10] == _PFX_POE_ADMIN:
-            grp, port = oid_t[10], oid_t[11]
+        elif len(oid_t) == 13 and oid_t[:11] == _PFX_POE_ADMIN:
+            grp, port = oid_t[11], oid_t[12]
             enabled = int(val) == 1
             mw = 4200 if enabled else 0
             self.upsert((*_PFX_POE_DETECT, grp, port), "2", 3 if enabled else 1)
@@ -479,6 +480,22 @@ class SnmpMibStore:
         return len(parsed)
 
     def inject_arp_fdb(self, mac: str, ip: str, if_index: int = 1, vlan: int = 10) -> None:
+        self.inject_fdb_only(mac, if_index, vlan=vlan)
+        if ip:
+            self.inject_arp_only(mac, ip, if_index=if_index)
+        self.sync_endpoint_state()
+
+    def inject_arp_only(self, mac: str, ip: str, if_index: int = 1) -> None:
+        mac_bytes = _normalize_mac_bytes(mac)
+        mac_hex = mac_bytes.hex()
+        ip_ints = tuple(int(o) for o in str(ip).split(".")[:4])
+        if len(ip_ints) == 4:
+            self.upsert((1, 3, 6, 1, 2, 1, 4, 22, 1, 2, int(if_index), *ip_ints), "4x", mac_hex)
+            self.upsert((1, 3, 6, 1, 2, 1, 4, 22, 1, 3, int(if_index), *ip_ints), "64", str(ip))
+            self.upsert((1, 3, 6, 1, 2, 1, 4, 22, 1, 4, int(if_index), *ip_ints), "2", 3)
+            self.sync_endpoint_state()
+
+    def inject_fdb_only(self, mac: str, if_index: int, vlan: int = 10) -> None:
         mac_bytes = _normalize_mac_bytes(mac)
         mac_hex = mac_bytes.hex()
         mac_ints = tuple(mac_bytes)
@@ -486,30 +503,58 @@ class SnmpMibStore:
         self.upsert((1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 2, *mac_ints), "2", int(if_index))
         self.upsert((1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 3, *mac_ints), "2", 3)
         self.upsert((1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 2, int(vlan), *mac_ints), "2", int(if_index))
-        if ip:
-            ip_ints = tuple(int(o) for o in str(ip).split(".")[:4])
-            if len(ip_ints) == 4:
-                self.upsert((1, 3, 6, 1, 2, 1, 4, 22, 1, 2, int(if_index), *ip_ints), "4x", mac_hex)
-                self.upsert((1, 3, 6, 1, 2, 1, 4, 22, 1, 3, int(if_index), *ip_ints), "64", str(ip))
-                self.upsert((1, 3, 6, 1, 2, 1, 4, 22, 1, 4, int(if_index), *ip_ints), "2", 3)
+        self.sync_endpoint_state()
+
+    def remove_fdb_only(self, mac: str) -> None:
+        mac_ints = tuple(_normalize_mac_bytes(mac))
+        changed = False
+        for k in list(self.keys):
+            if (
+                k[:11]
+                in (
+                    (1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 1),
+                    (1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 2),
+                    (1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 3),
+                )
+                and k[11:] == mac_ints
+            ):
+                self.delete(k)
+                changed = True
+            elif k[:13] == (1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 2) and k[14:] == mac_ints:
+                self.delete(k)
+                changed = True
+        if changed:
+            self.sync_endpoint_state()
+
+    def get_port_macs(self, if_index: int) -> list[str]:
+        target = int(if_index)
+        macs: set[str] = set()
+        for k, (_, val) in self.iter_prefix((1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 2)):
+            if len(k) == 17 and int(val) == target:
+                macs.add(":".join(f"{b:02x}" for b in k[11:17]))
+        for k, (_, val) in self.iter_prefix((1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 2)):
+            if len(k) == 20 and int(val) == target:
+                macs.add(":".join(f"{b:02x}" for b in k[14:20]))
+        return sorted(macs)
+
+    def get_down_port_macs(self) -> set[str]:
+        down: set[str] = set()
+        for k, (_, val) in self.iter_prefix(_PFX_IF_OPER):
+            if len(k) == 11 and int(val) != 1:
+                down.update(self.get_port_macs(k[10]))
+        return down
+
+    def reset_to_initial(self) -> None:
+        self.store = dict(self._initial_oids)
+        self.keys = sorted(self.store.keys())
+        self.base_uptime = int(self.store.get(OID_SYS_UPTIME, ("67", 100000))[1])
+        self._index_dynamic_counters()
+        self.endpoint.online = True
         self.sync_endpoint_state()
 
     def remove_arp_fdb(self, mac: str | None = None, ip: str | None = None) -> None:
         if mac:
-            mac_ints = tuple(_normalize_mac_bytes(mac))
-            for k in list(self.keys):
-                if (
-                    k[:11]
-                    in (
-                        (1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 1),
-                        (1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 2),
-                        (1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 3),
-                    )
-                    and k[11:] == mac_ints
-                ):
-                    self.delete(k)
-                elif k[:13] == (1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 2) and k[14:] == mac_ints:
-                    self.delete(k)
+            self.remove_fdb_only(mac)
         if ip:
             ip_ints = tuple(int(o) for o in str(ip).split(".")[:4])
             for k in list(self.keys):
@@ -879,6 +924,14 @@ class SnmpSimulatorPack(BaseSimulatorPack):
             await self.remove_device(dev_id)
         self._running = False
 
+    def set_port_change_callback(self, cb: Callable[[str, int, bool, bool], None] | None) -> None:
+        self._on_port_change = cb
+        for _, _, mib in self._agents.values():
+            mib.on_port_change = cb
+
+    def get_all_mibs(self) -> dict[str, SnmpMibStore]:
+        return {dev_id: entry[2] for dev_id, entry in self._agents.items()}
+
     def get_mib(self, device_id: str) -> SnmpMibStore | None:
         entry = self._agents.get(device_id)
         return entry[2] if entry else None
@@ -966,6 +1019,8 @@ class SnmpSimulatorPack(BaseSimulatorPack):
         if not entry or not ep:
             raise KeyError(f"Unknown SNMP device: {device_id}")
         mib = entry[2]
+        if patch.get("reset"):
+            mib.reset_to_initial()
         if "online" in patch:
             ep.online = bool(patch["online"])
         if "sys_name" in patch and patch["sys_name"] is not None:
@@ -1003,6 +1058,15 @@ class SnmpSimulatorPack(BaseSimulatorPack):
                 mib._recalc_poe_budget()
             if "alias" in pc:
                 mib.upsert((1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 18, if_idx), "4", str(pc["alias"]))
+            if "inject_errors" in pc:
+                burst = max(0, int(pc["inject_errors"]))
+                if burst > 0:
+                    cur_in = int(mib.store.get((1, 3, 6, 1, 2, 1, 2, 2, 1, 14, if_idx), ("65", 0))[1])
+                    cur_out = int(mib.store.get((1, 3, 6, 1, 2, 1, 2, 2, 1, 20, if_idx), ("65", 0))[1])
+                    cur_disc = int(mib.store.get((1, 3, 6, 1, 2, 1, 2, 2, 1, 13, if_idx), ("65", 0))[1])
+                    mib.upsert((1, 3, 6, 1, 2, 1, 2, 2, 1, 14, if_idx), "65", cur_in + burst)
+                    mib.upsert((1, 3, 6, 1, 2, 1, 2, 2, 1, 20, if_idx), "65", cur_out + max(1, burst // 2))
+                    mib.upsert((1, 3, 6, 1, 2, 1, 2, 2, 1, 13, if_idx), "65", cur_disc + max(0, burst // 4))
             for field, sub in (("in_discards", 13), ("in_errors", 14), ("out_discards", 19), ("out_errors", 20)):
                 if field in pc:
                     mib.upsert((1, 3, 6, 1, 2, 1, 2, 2, 1, sub, if_idx), "65", max(0, int(pc[field])))
