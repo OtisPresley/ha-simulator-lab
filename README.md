@@ -1,62 +1,146 @@
-# HA Simulator Lab
+# HA Simulator Lab: Home Assistant Custom Integration
 
-A generic, vendor-agnostic Home Assistant development and simulation sandbox.
+[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-41BDF5?logo=home-assistant&logoColor=white&style=flat)](https://www.home-assistant.io/)
+[![HACS Badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://hacs.xyz)
+[![HA installs](https://img.shields.io/badge/dynamic/json?url=https://analytics.home-assistant.io/custom_integrations.json&query=$.ha_simulator_lab.total&label=Installs&color=41BDF5)](https://analytics.home-assistant.io/custom_integrations.json)
+[![License: MIT](https://img.shields.io/badge/License-MIT-e0b416.svg)](https://github.com/OtisPresley/ha-simulator-lab/blob/main/LICENSE)
+[![CI / HACS / hassfest](https://img.shields.io/github/actions/workflow/status/OtisPresley/ha-simulator-lab/ci.yaml?branch=main&label=CI%20%2F%20HACS%20%2F%20hassfest)](https://github.com/OtisPresley/ha-simulator-lab/actions/workflows/ci.yaml)
 
-Build complete virtual smart homes directly inside Home Assistant—zero YAML editing, zero restarts, zero bundled personal data, and full support for **13 native Home Assistant entity platforms**.
+**HA Simulator Lab** is a generic, vendor-agnostic virtual smart-home builder, live cloner, and pluggable protocol simulator for **Home Assistant**. Build complete virtual homes directly in the UI—zero YAML editing, zero restarts, zero bundled personal data, and full support for **13 native Home Assistant entity platforms**.
 
-> Standalone HACS integration (13 native platforms), Live HA API Cloner & file importer, pluggable protocol simulator orchestrator (5 open-standard + 2 opt-in vendor packs), HA OS add-on, isolated `docker compose` stack, CLI bundle exporter, and CI privacy-leak check.
+---
 
-## Studio UI
+## 📖 Table of Contents
 
-### Home Builder
-![Home Builder tab showing presets, rooms, household simulator, and bulk device generator](docs/images/studio-home-builder.png)
+- [✨ Core Highlights](#-core-highlights)
+- [🛠️ Requirements](#️-requirements)
+- [📦 Installation](#-installation)
+  - [HACS (Recommended)](#hacs-recommended)
+  - [Manual Install](#manual-install)
+  - [Deployment Modes](#deployment-modes)
+- [📘 Documentation](#-documentation)
+- [🎛️ Companion Lovelace Card](#️-companion-lovelace-card)
+- [🏷️ Services](#️-services)
+- [🔧 Troubleshooting & Support](#-troubleshooting--support)
+- [💬 Community & Project Links](#-community--project-links)
 
-### Virtual Devices & Procedural Camera Previews
-![Virtual Devices tab showing live procedural camera preview with person detection overlay and device controls](docs/images/studio-virtual-devices.png)
+---
 
-### Clone & Import
-![Clone & Import tab with live HA API cloner and drag-and-drop JSON importer](docs/images/studio-clone-import.png)
+## ✨ Core Highlights
 
-### Protocol Packs
-![Protocol Packs tab connected to the orchestrator showing open-standard and opt-in vendor packs](docs/images/studio-protocol-packs.png)
+- 🧩 **13 Native Virtual Platforms**: Spawn live `light`, `switch`, `binary_sensor`, `sensor`, `lock`, `cover`, `fan`, `media_player`, `camera`, `climate`, `vacuum`, `alarm_control_panel`, and `device_tracker` entities directly through Home Assistant registries.
+- 🏠 **Floor & Room Builder**: Start with 1-click presets (`Apartment`, `Suburban Home`, `Smart Office`) or create custom floors and rooms live without editing YAML.
+- 🎲 **Bulk Procedural Device Generator**: Generate *N* devices per template distributed **evenly** or **randomly** across rooms with context-aware names and optional deterministic seeds.
+- 📷 **Procedural Virtual Cameras**: Stylized room scenes rendered dynamically with Pillow (day/night skies, live timestamp & `LIVE`/`REC` HUD, and `motion`/`person`/`pet`/`package`/`vehicle` overlays) — zero bundled media assets, plus optional custom JPEG overrides in `.storage/ha_simulator_lab/media/`.
+- 🚶 **Dynamic Household Activity Simulator**: Simulates realistic room-to-room movement across your virtual motion sensors, lights, and camera detection overlays.
+- 🔁 **Live HA API Cloner**: Clone floors, areas, and devices from another Home Assistant instance using an SSRF-safe URL and ephemeral Long-Lived Access Token (never logged, stored, or returned), with domain filtering, dry-run preview, and anonymization.
+- 📂 **Registry & Protocol Snapshot File Importer**: Drag-and-drop HA `.storage/core.*_registry` JSONs, `states.json`, Simulator Lab profiles, and protocol snapshots (`snmp`, `unifi`, `mqtt`, `modbus`, `http_rest`, `mdns_ssdp`, `av_matrix`) with secret scrubbing and IP/MAC/SSID anonymization.
+- 🔌 **Pluggable Protocol Orchestrator (`simulators/`)**: Pure-Python dual-mode engine (`isolated_ipam` for Docker Compose or `port_multiplex` for HA OS add-on / local dev) with 5 open-standard packs enabled by default (`mqtt`, `http_rest`, `mdns_ssdp`, `modbus`, `snmp`) and 2 opt-in vendor packs off by default (`unifi`, `av_matrix`).
+- 📤 **Portable JSON Profiles**: Export, copy, download, share, and re-import entire virtual homes (merge or replace) with a single click.
+- 🧰 **CLI Export & Privacy Guardrails**: Includes stdlib-only `tools/export_ha_bundle.py`, CI scanner `tools/check_privacy_leaks.py`, and `tools/bootstrap_oci_vm.sh`.
+- 🔒 **HACS-Compliant Privacy & Security**: Admin-gated WebSocket API and services, SSRF-safe URL validation, zero raw user YAML writes, and strict HACS conformance enforcement.
 
-## Features
+<p align="center">
+  <img width="900" alt="HA Simulator Lab Home Builder" src="docs/images/studio-home-builder.png" />
+</p>
 
-- **13 Native Virtual Platforms:** `light`, `switch`, `binary_sensor`, `sensor`, `lock`, `cover`, `fan`, `media_player`, `camera`, `climate`, `vacuum`, `alarm_control_panel`, and `device_tracker`.
-- **Floor & Room Builder:** Start with 1-click presets (`Apartment`, `Suburban Home`, `Smart Office`) or add custom floors and rooms live via HA's registries.
-- **Bulk Procedural Device Generator:** Spawn *N* devices per type distributed **evenly** or **randomly** across rooms with context-aware names and optional deterministic seeds.
-- **Procedural Virtual Cameras:** Stylized room scenes rendered on the fly with Pillow (day/night skies, live timestamp & `LIVE`/`REC` HUD, and `motion`/`person`/`pet`/`package`/`vehicle` detection overlays) — zero bundled image assets, plus optional custom JPEG overrides in `.storage/ha_simulator_lab/media/`.
-- **Dynamic Household Activity Simulator:** Simulates room-to-room movement across your generated motion sensors, lights, and cameras.
-- **Live HA API Cloner:** Clone floors, areas, and devices from another Home Assistant instance using an SSRF-safe URL and ephemeral Long-Lived Access Token (never logged, stored, or returned), with domain filtering, dry-run preview, and optional anonymization.
-- **Registry & Protocol Snapshot File Importer:** Upload HA `.storage/core.*_registry` JSONs, `states.json`, Simulator Lab profiles, and protocol snapshots (`snmp`, `unifi`, `mqtt`, `modbus`, `http_rest`, `mdns_ssdp`, `av_matrix`) with automatic secret scrubbing and optional IP/MAC/SSID anonymization.
-- **Pluggable Protocol Orchestrator (`simulators/`):** Pure-Python dual-mode engine (`isolated_ipam` for Docker Compose or `port_multiplex` for HA OS add-on / local dev) with:
-  - **Open-standard packs (enabled by default):** `mqtt`, `http_rest`, `mdns_ssdp`, `modbus`, `snmp`.
-  - **Opt-in vendor packs (off by default):** `unifi`, `av_matrix`.
-- **Portable JSON Profiles:** Export, share, and re-import entire virtual homes (merge or replace).
-- **Studio Sidebar Panel & Lovelace Card:** Admin-gated control UI (`ha-simulator-lab-card.js`).
+---
 
-## Deployment Modes
+## 🛠️ Requirements
 
-1. **Standalone HACS Integration** (zero external services — instructions below).
-2. **HA OS Add-on (`ha_simulator_orchestrator/`):** Add this repository (`repository.yaml`) in **Settings → Add-ons → Add-on Store → Repositories** to run the orchestrator in `port_multiplex` mode beside HA OS.
-3. **Docker Compose (`docker-compose.yml`):** Run `docker compose up -d --build` for an isolated `172.29.0.0/24` lab network (`isolated_ipam` mode) with custom integrations mounted via `./mounts/custom_components/`.
-4. **Cloud Example — OCI Always Free + Tailscale:** See **[docs/cloud-oci-tailscale.md](docs/cloud-oci-tailscale.md)** for a complete step-by-step guide to running a $0/month remote sandbox on Oracle Cloud Infrastructure (Ampere ARM64) secured privately with Tailscale.
+- **Home Assistant**: version `2024.6.0` or newer.
+- **Standalone Mode**: Zero external dependencies — native virtual platforms and procedural cameras work immediately out of the box.
+- **Protocol Orchestrator *(optional)***: Required only for live protocol emulation (`mqtt`, `http_rest`, `mdns_ssdp`, `modbus`, `snmp`, `unifi`, `av_matrix`).
 
-## CLI Tools
+| Deployment Mode | Network Mode | External Requirements | Best For |
+|---|---|---|---|
+| **Standalone HACS Integration** | None | None | Virtual smart-home UI, dashboard & automation testing |
+| **HA OS Add-on** (`ha_simulator_orchestrator/`) | `port_multiplex` | Home Assistant OS / Supervised | Running protocol packs alongside HA OS |
+| **Docker Compose** (`docker-compose.yml`) | `isolated_ipam` (`172.29.0.0/24`) | Docker Engine + Compose v2 | Fully isolated dev lab with custom integrations mounted |
+| **OCI Always Free + Tailscale** | `isolated_ipam` (`172.29.0.0/24`) | Free ARM64 VM + Tailscale | \$0/month private remote testing sandbox |
 
-- `tools/export_ha_bundle.py` — Stdlib-only exporter (`--config-dir`, `--ssh-target`, or `--ha-url` + `$HA_TOKEN`) with secret scrubbing and `--anonymize`.
-- `tools/check_privacy_leaks.py` — CI scanner checking for tokens, JWTs, private keys, Tailscale CGNAT IPs, public IPv4s, and non-synthetic MACs.
-- `tools/bootstrap_oci_vm.sh` — Generic OCI Always Free ARM64 + Docker + Tailscale bootstrap helper.
+---
 
-## Installation (HACS / Manual)
+## 📦 Installation
 
-1. Copy `custom_components/ha_simulator_lab/` into your Home Assistant `config/custom_components/` directory (or add this repository in HACS as a custom integration).
-2. Restart Home Assistant.
-3. Go to **Settings → Devices & Services → Add Integration → HA Simulator Lab**.
-4. Configure your default simulated Wi-Fi SSID (defaults to `LabWiFi`) and leave the optional Orchestrator URL blank for standalone mode.
-5. Open **Simulator Lab** from the sidebar to build your virtual home.
+### HACS (Recommended)
 
-## Services
+[![Open your Home Assistant instance and show the repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=OtisPresley&repository=ha-simulator-lab)
+
+[![Open your Home Assistant instance and add this integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=ha_simulator_lab)
+
+1. In Home Assistant, open **HACS → Integrations**.
+2. Search for **HA Simulator Lab** and click **Download**.
+   *(Fallback if not yet visible in your local catalog cache: click the three dots `⋮` → **Custom Repositories**, add `https://github.com/OtisPresley/ha-simulator-lab` as **Integration**, and download.)*
+3. **Restart Home Assistant**.
+4. Navigate to **Settings → Devices & Services → Add Integration → HA Simulator Lab**.
+5. Configure your default simulated Wi-Fi SSID (defaults to `LabWiFi`) and leave the optional **Orchestrator URL** blank for standalone mode.
+
+---
+
+### Manual Install
+
+1. Copy `custom_components/ha_simulator_lab` into your Home Assistant config directory under `/config/custom_components/ha_simulator_lab`.
+2. **Restart Home Assistant**.
+3. Navigate to **Settings → Devices & Services → Add Integration → HA Simulator Lab**.
+
+---
+
+### Deployment Modes
+
+- **HA OS Add-on (`ha_simulator_orchestrator/`)**: Add `https://github.com/OtisPresley/ha-simulator-lab` (`repository.yaml`) under **Settings → Add-ons → Add-on Store → Repositories** to run the orchestrator in `port_multiplex` mode beside HA OS.
+- **Docker Compose (`docker-compose.yml`)**: Run `docker compose up -d --build` for an isolated `172.29.0.0/24` lab network (`isolated_ipam` mode) with custom integrations mounted via `./mounts/custom_components/`.
+- **Cloud Example — OCI Always Free + Tailscale**: Follow **[docs/cloud-oci-tailscale.md](docs/cloud-oci-tailscale.md)** for a complete step-by-step guide to running a private remote sandbox on Oracle Cloud Infrastructure (Ampere ARM64) over Tailscale.
+
+---
+
+## 📘 Documentation
+
+Comprehensive setup guides and references are maintained in the **[GitHub Wiki](https://github.com/OtisPresley/ha-simulator-lab/wiki)**:
+
+- 🏠 **[Overview & Architecture](https://github.com/OtisPresley/ha-simulator-lab/wiki/Home)** – Capabilities, 13 native platforms, and deployment architecture.
+- 📦 **[Installation & Deployment](https://github.com/OtisPresley/ha-simulator-lab/wiki/Installation)** – HACS, manual install, HA OS add-on, Docker Compose, and OCI cloud setup.
+- ⚙️ **[Integration Configuration](https://github.com/OtisPresley/ha-simulator-lab/wiki/Integration-Configuration)** – Config flow, options flow, SSID, sidebar toggle, and orchestrator URL.
+- 🎛️ **[Studio UI & Lovelace Card](https://github.com/OtisPresley/ha-simulator-lab/wiki/Lovelace-Card)** – Home Builder, Virtual Devices, Clone & Import, Protocol Packs, and Profiles tabs.
+- 🔁 **[Cloning & Importing](https://github.com/OtisPresley/ha-simulator-lab/wiki/Cloning-and-Importing)** – Live HA API Cloner, registry/snapshot importer, anonymization, and CLI exporter.
+- 🔌 **[Protocol Packs & Orchestrator](https://github.com/OtisPresley/ha-simulator-lab/wiki/Protocol-Packs-and-Orchestrator)** – Dual-mode networking, open-standard packs, and opt-in vendor packs.
+- 🏷️ **[Services Reference](https://github.com/OtisPresley/ha-simulator-lab/wiki/Services)** – Complete parameter specs and YAML examples for all 6 services.
+- 🔧 **[Troubleshooting](https://github.com/OtisPresley/ha-simulator-lab/wiki/Troubleshooting)** – Card caching, orchestrator connectivity, camera frames, and dev logs.
+- ❓ **[FAQ](https://github.com/OtisPresley/ha-simulator-lab/wiki/FAQ)** – Privacy guarantees, custom camera images, and standalone vs. orchestrator mode.
+
+Additional repository guides:
+- **[OCI Always Free + Tailscale Cloud Guide](docs/cloud-oci-tailscale.md)**
+- **[Portable Profile Examples](profiles/README.md)**
+
+---
+
+## 🎛️ Companion Lovelace Card
+
+The integration automatically registers both the **Simulator Lab** sidebar panel and the bundled **`custom:ha-simulator-lab-card`** ES module — no manual resource setup is required.
+
+```yaml
+type: custom:ha-simulator-lab-card
+```
+
+<p align="center">
+  <img width="900" alt="HA Simulator Lab Virtual Devices with live procedural camera preview" src="docs/images/studio-virtual-devices.png" />
+</p>
+
+<p align="center">
+  <img width="900" alt="HA Simulator Lab Clone and Import tab" src="docs/images/studio-clone-import.png" />
+</p>
+
+<p align="center">
+  <img width="900" alt="HA Simulator Lab Protocol Packs tab connected to orchestrator" src="docs/images/studio-protocol-packs.png" />
+</p>
+
+See the **[Studio UI & Lovelace Card Wiki Guide](https://github.com/OtisPresley/ha-simulator-lab/wiki/Lovelace-Card)** for keyboard shortcuts, camera previews, and drag-and-drop importing.
+
+---
+
+## 🏷️ Services
+
+HA Simulator Lab registers **6 admin-gated services**:
 
 - `ha_simulator_lab.apply_preset` — Create floors and rooms from a preset (`apartment`, `suburban_home`, `smart_office`).
 - `ha_simulator_lab.add_device` — Add a single virtual device.
@@ -65,9 +149,58 @@ Build complete virtual smart homes directly inside Home Assistant—zero YAML ed
 - `ha_simulator_lab.remove_device` — Remove a virtual device and clean up its registry entries.
 - `ha_simulator_lab.reset_devices` — Remove all virtual devices managed by HA Simulator Lab.
 
-## Development
+```yaml
+# Apply a starter home preset
+action: ha_simulator_lab.apply_preset
+data:
+  preset_id: apartment
 
-```bash
-ruff check .
-pytest -v
+# Bulk-generate reproducible devices spread evenly across rooms
+action: ha_simulator_lab.generate_devices
+data:
+  counts:
+    light: 4
+    motion_sensor: 2
+    camera: 1
+    climate: 1
+  distribution: even
+  seed: 42
 ```
+
+### CLI Tools
+
+- `tools/export_ha_bundle.py` — Stdlib-only exporter (`--config-dir`, `--ssh-target`, or `--ha-url` + `$HA_TOKEN`) with secret scrubbing and `--anonymize`.
+- `tools/check_privacy_leaks.py` — CI scanner checking for tokens, JWTs, private keys, Tailscale CGNAT IPs, public IPv4s, and non-synthetic MACs.
+- `tools/bootstrap_oci_vm.sh` — Generic OCI Always Free ARM64 + Docker + Tailscale bootstrap helper.
+
+See the **[Services Reference Wiki](https://github.com/OtisPresley/ha-simulator-lab/wiki/Services)** for full parameter documentation.
+
+---
+
+## 🔧 Troubleshooting & Support
+
+### Common Issues Quick Guide
+
+- **Studio UI not updating after upgrade**: Restart Home Assistant and hard-refresh your browser (`Ctrl+Shift+R` / `Cmd+Shift+R`). The card URL includes dynamic `?v=<version>&t=<mtime>` cache-busting.
+- **Orchestrator shows unreachable**: Verify the HA OS add-on or `docker compose` container is running and reachable from Home Assistant on port `8099`.
+- **Camera previews missing in Virtual Devices**: Confirm Home Assistant exposes `/api/camera_proxy/` for the entity and Pillow is installed (included in official Home Assistant Container and HA OS builds).
+- **Local Python venv repair notices**: Running Home Assistant directly in a Python `.venv` triggers HA Core's `deprecated_method` / `orjson` alerts. Use `docker compose up -d --build` for a supported Container environment.
+
+For full diagnostics, see the **[Troubleshooting Wiki](https://github.com/OtisPresley/ha-simulator-lab/wiki/Troubleshooting)**.
+
+---
+
+## 💬 Community & Project Links
+
+- 💬 **[GitHub Discussions](https://github.com/OtisPresley/ha-simulator-lab/discussions)**: Ask questions, share profiles, and join community discussions.
+- 🐞 **[GitHub Issues](https://github.com/OtisPresley/ha-simulator-lab/issues)**: Report bugs or request features.
+- 📦 **[Changelog](https://github.com/OtisPresley/ha-simulator-lab/blob/main/CHANGELOG.md)**: Full release notes and version history.
+- 📘 **[GitHub Wiki](https://github.com/OtisPresley/ha-simulator-lab/wiki)**: Complete documentation and guides.
+
+---
+
+If you find this integration useful and want to support its ongoing development:
+
+[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/OtisPresley)
+[![Buy Me a Coffee](https://img.shields.io/badge/Support-Buy%20Me%20a%20Coffee-orange)](https://www.buymeacoffee.com/OtisPresley)
+[![Donate via PayPal](https://img.shields.io/badge/Donate-PayPal-blue.svg)](https://paypal.me/OtisPresley)
