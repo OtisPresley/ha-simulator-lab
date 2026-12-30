@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .cloner import (
     CLONEABLE_DOMAINS,
@@ -14,7 +17,15 @@ from .cloner import (
     build_profile_from_ha_data,
     parse_uploaded_files,
 )
+from .config_flow import validate_http_url
 from .const import CAMERA_SCENES, DOMAIN, HOME_PRESETS, VIRTUAL_DEVICE_TEMPLATES
+
+try:
+    import aiohttp
+except ImportError:  # pragma: no cover - standalone tests without aiohttp installed
+    aiohttp = None  # type: ignore[assignment]
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _get_runtime(hass: HomeAssistant) -> dict[str, Any] | None:
@@ -42,6 +53,8 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
         ws_clone_live_ha,
         ws_import_files,
         ws_remove_snapshot,
+        ws_orchestrator_status,
+        ws_orchestrator_action,
     ):
         websocket_api.async_register_command(hass, cmd)
 
@@ -480,3 +493,146 @@ async def ws_remove_snapshot(
         connection.send_error(msg["id"], "invalid_input", str(err))
     except KeyError as err:
         connection.send_error(msg["id"], "not_found", str(err))
+
+
+async def _async_orch_request(
+    hass: HomeAssistant,
+    base_url: str,
+    method: str,
+    path: str,
+    json_body: dict[str, Any] | None = None,
+    timeout_seconds: int = 10,
+) -> tuple[int, Any]:
+    clean_url = validate_http_url(base_url, allow_empty=False)
+    session = async_get_clientsession(hass)
+    kwargs: dict[str, Any] = {}
+    if json_body is not None:
+        kwargs["json"] = json_body
+    if aiohttp is not None:
+        kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout_seconds)
+
+    async def _do_req() -> tuple[int, Any]:
+        req_fn = getattr(session, method.lower())
+        async with req_fn(f"{clean_url}{path}", **kwargs) as resp:
+            return int(resp.status), await resp.json()
+
+    try:
+        return await asyncio.wait_for(_do_req(), timeout=timeout_seconds)
+    except (TimeoutError, asyncio.TimeoutError) as err:  # noqa: UP041
+        raise RuntimeError("Timed out reaching Simulator Lab Orchestrator") from err
+    except OSError as err:
+        raise RuntimeError("Network error reaching Simulator Lab Orchestrator") from err
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/orchestrator_status"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_orchestrator_status(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return status of the optional protocol orchestrator."""
+    rt = _get_runtime(hass)
+    if not rt:
+        connection.send_error(msg["id"], "not_configured", "HA Simulator Lab is not configured")
+        return
+    orch_url = str(rt.get("orchestrator_url") or "").strip()
+    if not orch_url:
+        connection.send_result(msg["id"], {"connected": False, "standalone": True})
+        return
+    try:
+        status, state_data = await _async_orch_request(hass, orch_url, "GET", "/api/state")
+        if status >= 400:
+            connection.send_error(msg["id"], "orchestrator_error", f"Orchestrator returned HTTP {status}")
+            return
+        connection.send_result(
+            msg["id"],
+            {
+                "connected": True,
+                "standalone": False,
+                "orchestrator_url": orch_url,
+                "network_mode": state_data.get("network_mode"),
+                "packs": state_data.get("packs", []),
+                "devices": state_data.get("devices", []),
+            },
+        )
+    except (ValueError, RuntimeError) as err:
+        connection.send_result(
+            msg["id"],
+            {"connected": False, "standalone": False, "orchestrator_url": orch_url, "error": str(err)},
+        )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/orchestrator_action",
+        vol.Required("action"): str,
+        vol.Optional("pack_id"): str,
+        vol.Optional("device_id"): str,
+        vol.Optional("template_id"): str,
+        vol.Optional("name"): str,
+        vol.Optional("payload"): dict,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_orchestrator_action(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Proxy validated admin actions to the configured protocol orchestrator."""
+    rt = _get_runtime(hass)
+    if not rt:
+        connection.send_error(msg["id"], "not_configured", "HA Simulator Lab is not configured")
+        return
+    orch_url = str(rt.get("orchestrator_url") or "").strip()
+    if not orch_url:
+        connection.send_error(msg["id"], "standalone_mode", "No Orchestrator URL configured")
+        return
+
+    action = str(msg["action"]).strip().lower()
+    pack_id = str(msg.get("pack_id") or "").strip()
+    device_id = str(msg.get("device_id") or "").strip()
+
+    try:
+        if action in ("enable_pack", "disable_pack"):
+            if not _SAFE_ID_RE.match(pack_id):
+                raise ValueError("Invalid pack_id")
+            verb = "enable" if action == "enable_pack" else "disable"
+            status, body = await _async_orch_request(hass, orch_url, "POST", f"/api/packs/{pack_id}/{verb}")
+        elif action == "spawn_device":
+            if not _SAFE_ID_RE.match(pack_id):
+                raise ValueError("Invalid pack_id")
+            req_body = {
+                "pack_id": pack_id,
+                "template_id": str(msg.get("template_id") or ""),
+                "name": str(msg.get("name") or ""),
+                "config": msg.get("payload") or {},
+            }
+            status, body = await _async_orch_request(hass, orch_url, "POST", "/api/devices", req_body)
+        elif action == "update_device":
+            if not _SAFE_ID_RE.match(device_id):
+                raise ValueError("Invalid device_id")
+            status, body = await _async_orch_request(
+                hass, orch_url, "PATCH", f"/api/devices/{device_id}", msg.get("payload") or {}
+            )
+        elif action == "remove_device":
+            if not _SAFE_ID_RE.match(device_id):
+                raise ValueError("Invalid device_id")
+            status, body = await _async_orch_request(hass, orch_url, "DELETE", f"/api/devices/{device_id}")
+        else:
+            raise ValueError(f"Unsupported orchestrator action: {action}")
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_input", str(err))
+        return
+    except RuntimeError as err:
+        connection.send_error(msg["id"], "orchestrator_error", str(err))
+        return
+
+    if status >= 400:
+        err_msg = body.get("error") if isinstance(body, dict) else f"HTTP {status}"
+        connection.send_error(msg["id"], "orchestrator_error", str(err_msg))
+        return
+    connection.send_result(msg["id"], body)

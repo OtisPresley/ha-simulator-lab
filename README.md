@@ -4,7 +4,7 @@ A generic, vendor-agnostic Home Assistant development and simulation sandbox.
 
 Build complete virtual smart homes directly inside Home Assistant—zero YAML editing, zero restarts, zero bundled personal data, and full support for **13 native Home Assistant entity platforms**.
 
-> **Status:** Phases 1 & 2 complete (standalone virtual smart home core, Live HA API Cloner, and Registry/Snapshot File Importer). Phase 3 (pluggable protocol simulator packs, HA OS add-on, and isolated `docker compose` stack) is next.
+> **Status:** Phases 1, 2 & 3 complete — standalone HACS integration (13 native platforms), Live HA API Cloner & file importer, pluggable protocol simulator orchestrator (5 open-standard + 2 opt-in vendor packs), HA OS add-on, isolated `docker compose` stack, CLI bundle exporter, and CI privacy-leak check.
 
 ## Features
 
@@ -13,10 +13,26 @@ Build complete virtual smart homes directly inside Home Assistant—zero YAML ed
 - **Bulk Procedural Device Generator:** Spawn *N* devices per type distributed **evenly** or **randomly** across rooms with context-aware names and optional deterministic seeds.
 - **Procedural Virtual Cameras:** Stylized room scenes rendered on the fly with Pillow (day/night skies, live timestamp & `LIVE`/`REC` HUD, and `motion`/`person`/`pet`/`package`/`vehicle` detection overlays) — zero bundled image assets, plus optional custom JPEG overrides in `.storage/ha_simulator_lab/media/`.
 - **Dynamic Household Activity Simulator:** Simulates room-to-room movement across your generated motion sensors, lights, and cameras.
-- **Live HA API Cloner (Phase 2):** Clone floors, areas, and devices from another Home Assistant instance using an SSRF-safe URL and ephemeral Long-Lived Access Token (never logged, stored, or returned), with domain filtering, dry-run preview, and optional anonymization.
-- **Registry & Protocol Snapshot File Importer (Phase 2):** Upload HA `.storage/core.*_registry` JSONs, `states.json`, Simulator Lab profiles, and protocol snapshots (`snmp`, `unifi`, `mqtt`, `modbus`, `http_rest`, `mdns_ssdp`, `av_matrix`) with automatic secret scrubbing and optional IP/MAC/SSID anonymization.
+- **Live HA API Cloner:** Clone floors, areas, and devices from another Home Assistant instance using an SSRF-safe URL and ephemeral Long-Lived Access Token (never logged, stored, or returned), with domain filtering, dry-run preview, and optional anonymization.
+- **Registry & Protocol Snapshot File Importer:** Upload HA `.storage/core.*_registry` JSONs, `states.json`, Simulator Lab profiles, and protocol snapshots (`snmp`, `unifi`, `mqtt`, `modbus`, `http_rest`, `mdns_ssdp`, `av_matrix`) with automatic secret scrubbing and optional IP/MAC/SSID anonymization.
+- **Pluggable Protocol Orchestrator (`simulators/`):** Pure-Python dual-mode engine (`isolated_ipam` for Docker Compose or `port_multiplex` for HA OS add-on / local dev) with:
+  - **Open-standard packs (enabled by default):** `mqtt`, `http_rest`, `mdns_ssdp`, `modbus`, `snmp`.
+  - **Opt-in vendor packs (off by default):** `unifi`, `av_matrix`.
 - **Portable JSON Profiles:** Export, share, and re-import entire virtual homes (merge or replace).
 - **Studio Sidebar Panel & Lovelace Card:** Admin-gated control UI (`ha-simulator-lab-card.js`).
+
+## Deployment Modes
+
+1. **Standalone HACS Integration** (zero external services — instructions below).
+2. **HA OS Add-on (`ha_simulator_orchestrator/`):** Add this repository (`repository.yaml`) in **Settings → Add-ons → Add-on Store → Repositories** to run the orchestrator in `port_multiplex` mode beside HA OS.
+3. **Docker Compose (`docker-compose.yml`):** Run `docker compose up -d --build` for an isolated `172.29.0.0/24` lab network (`isolated_ipam` mode) with custom integrations mounted via `./mounts/custom_components/`.
+4. **Cloud Example — OCI Always Free + Tailscale:** See **[docs/cloud-oci-tailscale.md](docs/cloud-oci-tailscale.md)** for a complete step-by-step guide to running a $0/month remote sandbox on Oracle Cloud Infrastructure (Ampere ARM64) secured privately with Tailscale.
+
+## CLI Tools
+
+- `tools/export_ha_bundle.py` — Stdlib-only exporter (`--config-dir`, `--ssh-target`, or `--ha-url` + `$HA_TOKEN`) with secret scrubbing and `--anonymize`.
+- `tools/check_privacy_leaks.py` — CI scanner checking for tokens, JWTs, private keys, Tailscale CGNAT IPs, public IPv4s, and non-synthetic MACs.
+- `tools/bootstrap_oci_vm.sh` — Generic OCI Always Free ARM64 + Docker + Tailscale bootstrap helper.
 
 ## Installation (HACS / Manual)
 

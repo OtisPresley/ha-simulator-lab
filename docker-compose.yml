@@ -1,0 +1,51 @@
+services:
+  sim-orchestrator:
+    build:
+      context: .
+      dockerfile: simulators/Dockerfile
+    container_name: ha-sim-orchestrator
+    hostname: sim-orchestrator
+    cap_add:
+      - NET_ADMIN
+    environment:
+      - SIM_NETWORK_MODE=${SIM_NETWORK_MODE:-isolated_ipam}
+      - SIM_PACKS=${SIM_PACKS:-mqtt,http_rest,mdns_ssdp,modbus,snmp}
+      - SIM_HOST=0.0.0.0
+      - SIM_PORT=8099
+      - SIM_PERSIST_DIR=/state
+      - SIM_SNAPSHOTS_DIR=/snapshots
+    volumes:
+      - ./sim_state:/state
+      - ./snapshots:/snapshots:ro
+    networks:
+      ha_sim_net:
+        ipv4_address: 172.29.0.5
+    restart: unless-stopped
+
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: ha-simulator-lab
+    hostname: homeassistant
+    depends_on:
+      sim-orchestrator:
+        condition: service_started
+    environment:
+      - TZ=${TZ:-UTC}
+    ports:
+      - "${HA_PORT:-8123}:8123"
+    volumes:
+      - ./ha_config:/config
+      - ./mounts/custom_components:/config/custom_components
+      - ./custom_components/ha_simulator_lab:/config/custom_components/ha_simulator_lab:ro
+    networks:
+      ha_sim_net:
+        ipv4_address: 172.29.0.10
+    restart: unless-stopped
+
+networks:
+  ha_sim_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+          gateway: 172.29.0.250

@@ -63,6 +63,9 @@ class HaSimulatorLabStudio extends HTMLElement {
     this._uploadReplace = false;
     this._uploadResult = null;
     this._uploadBusy = false;
+    this._orch = null;
+    this._orchLoading = false;
+    this._packSpawn = { pack_id: "", template_id: "", name: "" };
     this._eventsBound = false;
   }
 
@@ -131,11 +134,17 @@ class HaSimulatorLabStudio extends HTMLElement {
     try {
       if (action === "tab") {
         this._activeTab = btn.getAttribute("data-tab") || "builder";
+        if (this._activeTab === "packs" && !this._orch && !this._orchLoading) {
+          await this._loadOrchestrator();
+        }
         this._render();
         return;
       }
       if (action === "refresh") {
         await this._loadState();
+        if (this._activeTab === "packs") {
+          await this._loadOrchestrator();
+        }
         return;
       }
       if (action === "apply-preset") {
@@ -371,6 +380,45 @@ class HaSimulatorLabStudio extends HTMLElement {
         await this._ws("remove_snapshot", { snapshot_id: snapId });
         this._showToast("Removed protocol snapshot", "info");
         await this._loadState(true);
+        return;
+      }
+      if (action === "orch-refresh") {
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "orch-toggle-pack") {
+        const packId = btn.getAttribute("data-pack-id") || "";
+        const enable = btn.getAttribute("data-enable") === "true";
+        await this._ws("orchestrator_action", {
+          action: enable ? "enable_pack" : "disable_pack",
+          pack_id: packId,
+        });
+        this._showToast(`${enable ? "Enabled" : "Disabled"} ${packId} pack`, "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "orch-spawn") {
+        const packId = btn.getAttribute("data-pack-id") || "";
+        const tmplEl = this.shadowRoot.querySelector(`select[data-spawn-tmpl="${CSS.escape(packId)}"]`);
+        const nameEl = this.shadowRoot.querySelector(`input[data-spawn-name="${CSS.escape(packId)}"]`);
+        const templateId = tmplEl?.value || "";
+        const name = (nameEl?.value || "").trim();
+        await this._ws("orchestrator_action", {
+          action: "spawn_device",
+          pack_id: packId,
+          template_id: templateId,
+          name,
+        });
+        if (nameEl) nameEl.value = "";
+        this._showToast(`Spawned simulated ${packId} device`, "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "orch-delete-device") {
+        const orchDevId = btn.getAttribute("data-device-id") || "";
+        await this._ws("orchestrator_action", { action: "remove_device", device_id: orchDevId });
+        this._showToast("Removed simulated endpoint", "info");
+        await this._loadOrchestrator();
         return;
       }
     } catch (err) {
@@ -846,6 +894,118 @@ class HaSimulatorLabStudio extends HTMLElement {
     `;
   }
 
+  async _loadOrchestrator() {
+    this._orchLoading = true;
+    this._render();
+    try {
+      this._orch = await this._ws("orchestrator_status");
+    } catch (err) {
+      this._orch = { connected: false, standalone: false, error: err?.message || String(err) };
+    } finally {
+      this._orchLoading = false;
+      this._render();
+    }
+  }
+
+  _renderPacksTab() {
+    if (this._orchLoading && !this._orch) {
+      return `<div class="empty-box">Connecting to Protocol Orchestrator...</div>`;
+    }
+    const orch = this._orch || { connected: false, standalone: !this._data?.orchestrator_url };
+    if (!orch.connected) {
+      return `
+        <div class="panel">
+          <h3>Protocol Simulator Packs</h3>
+          <p class="muted">${
+            orch.standalone
+              ? "Running in standalone mode (no Orchestrator URL configured). Native virtual smart-home devices work with zero external services."
+              : `Could not reach orchestrator at <code>${escapeHtml(orch.orchestrator_url || "")}</code>: ${escapeHtml(orch.error || "unreachable")}`
+          }</p>
+          <p class="muted" style="margin-top:8px">To enable live protocol emulators (<code>mqtt</code>, <code>http_rest</code>, <code>mdns_ssdp</code>, <code>modbus</code>, <code>snmp</code>, plus opt-in <code>unifi</code> and <code>av_matrix</code>), start the <strong>HA Simulator Lab Orchestrator</strong> add-on or <code>docker compose</code> stack and set the Orchestrator URL in integration options.</p>
+          <div class="btn-row" style="margin-top:10px">
+            <button class="btn primary" data-action="orch-refresh">Retry Connection</button>
+          </div>
+        </div>
+      `;
+    }
+
+    const packs = Array.isArray(orch.packs) ? orch.packs : [];
+    const devices = Array.isArray(orch.devices) ? orch.devices : [];
+    const renderPackCard = (p) => {
+      const tmplEntries = Object.entries(p.templates || {});
+      return `
+        <div class="dev-card">
+          <div class="dev-head">
+            <strong>${escapeHtml(p.display_name || p.pack_id)}</strong>
+            <span class="badge ${p.running ? "ok" : ""}">${p.running ? "RUNNING" : "OFF"}</span>
+          </div>
+          <div class="muted" style="margin:6px 0">${escapeHtml(p.description || "")}</div>
+          <div class="dev-meta">
+            <span>${p.category === "vendor_opt_in" ? "Opt-In Vendor Pack" : "Open Standard"}</span>
+            <span>${num(p.device_count)} active</span>
+          </div>
+          <div class="btn-row" style="margin-top:10px">
+            <button class="btn sm ${p.running ? "warn" : "ok"}" data-action="orch-toggle-pack" data-pack-id="${escapeHtml(p.pack_id)}" data-enable="${p.running ? "false" : "true"}">${p.running ? "Disable" : "Enable"}</button>
+          </div>
+          ${
+            p.running && tmplEntries.length
+              ? `<div class="inline-form">
+                  <select data-spawn-tmpl="${escapeHtml(p.pack_id)}">
+                    ${tmplEntries.map(([tid, t]) => `<option value="${escapeHtml(tid)}">${escapeHtml(t.label || tid)}</option>`).join("")}
+                  </select>
+                  <input type="text" placeholder="Device name" data-spawn-name="${escapeHtml(p.pack_id)}" />
+                  <button class="btn sm primary" data-action="orch-spawn" data-pack-id="${escapeHtml(p.pack_id)}">+ Spawn</button>
+                </div>`
+              : ""
+          }
+        </div>
+      `;
+    };
+
+    const openPacks = packs.filter((p) => p.category !== "vendor_opt_in");
+    const vendorPacks = packs.filter((p) => p.category === "vendor_opt_in");
+
+    return `
+      <div class="toolbar">
+        <span class="badge ok">CONNECTED</span>
+        <code>${escapeHtml(orch.orchestrator_url || "")}</code>
+        <span class="badge">${escapeHtml(orch.network_mode || "port_multiplex")}</span>
+        <button class="btn sm" data-action="orch-refresh">Refresh Orchestrator</button>
+      </div>
+      <h3>Open-Standard Packs</h3>
+      <div class="device-grid" style="margin:8px 0 16px">${openPacks.map(renderPackCard).join("")}</div>
+      <h3>Opt-In Vendor Packs (Off by Default)</h3>
+      <div class="device-grid" style="margin:8px 0 16px">${vendorPacks.map(renderPackCard).join("")}</div>
+      <div class="panel">
+        <h3>Live Simulated Protocol Endpoints (${devices.length})</h3>
+        ${
+          devices.length === 0
+            ? `<div class="empty-box" style="margin-top:8px">No protocol devices spawned yet. Enable a pack and click + Spawn above.</div>`
+            : `<div class="device-grid" style="margin-top:10px">
+                ${devices
+                  .map(
+                    (d) => `
+                      <div class="dev-card">
+                        <div class="dev-head">
+                          <strong>${escapeHtml(d.name)}</strong>
+                          <span class="badge ok">${escapeHtml(d.pack_id)}</span>
+                        </div>
+                        <div class="dev-meta">
+                          <code>${escapeHtml(d.protocol)}://${escapeHtml(d.host)}:${num(d.port)}</code>
+                          <span class="badge">${escapeHtml(d.template_id)}</span>
+                        </div>
+                        <div class="btn-row" style="margin-top:10px">
+                          <button class="btn sm danger" data-action="orch-delete-device" data-device-id="${escapeHtml(d.device_id)}">Remove</button>
+                        </div>
+                      </div>`
+                  )
+                  .join("")}
+              </div>`
+        }
+      </div>
+    `;
+  }
+
   _renderProfilesTab() {
     return `
       <div class="grid-two">
@@ -929,6 +1089,8 @@ class HaSimulatorLabStudio extends HTMLElement {
       body = this._renderDevicesTab();
     } else if (this._activeTab === "import") {
       body = this._renderImportTab();
+    } else if (this._activeTab === "packs") {
+      body = this._renderPacksTab();
     } else {
       body = this._renderProfilesTab();
     }
@@ -1014,6 +1176,7 @@ class HaSimulatorLabStudio extends HTMLElement {
           <button class="tab-btn ${this._activeTab === "builder" ? "active" : ""}" data-action="tab" data-tab="builder">Home Builder</button>
           <button class="tab-btn ${this._activeTab === "devices" ? "active" : ""}" data-action="tab" data-tab="devices">Virtual Devices</button>
           <button class="tab-btn ${this._activeTab === "import" ? "active" : ""}" data-action="tab" data-tab="import">Clone & Import</button>
+          <button class="tab-btn ${this._activeTab === "packs" ? "active" : ""}" data-action="tab" data-tab="packs">Protocol Packs</button>
           <button class="tab-btn ${this._activeTab === "profiles" ? "active" : ""}" data-action="tab" data-tab="profiles">Profiles</button>
         </div>
         ${body}

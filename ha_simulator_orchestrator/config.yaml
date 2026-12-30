@@ -1,0 +1,32 @@
+name: HA Simulator Lab Orchestrator
+version: "0.1.0"
+slug: ha_simulator_orchestrator
+description: Pluggable protocol simulator orchestrator (MQTT, HTTP/REST, mDNS/SSDP, Modbus, SNMP, plus opt-in vendor packs).
+url: https://github.com/OtisPresley/ha-simulator-lab
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+ports:
+  8099/tcp: 8099
+ports_description:
+  8099/tcp: Orchestrator Control API
+options:
+  network_mode: port_multiplex
+  enabled_packs:
+    - mqtt
+    - http_rest
+    - mdns_ssdp
+    - modbus
+    - snmp
+  vendor_packs: []
+  log_level: info
+schema:
+  network_mode: list(port_multiplex|isolated_ipam)
+  enabled_packs:
+    - list(mqtt|http_rest|mdns_ssdp|modbus|snmp)
+  vendor_packs:
+    - list(unifi|av_matrix)
+  log_level: list(debug|info|warning|error)
