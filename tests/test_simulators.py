@@ -251,9 +251,9 @@ async def test_vendor_packs_opt_in_and_orchestrator_lifecycle(tmp_path: Path) ->
         status, dev_list = await asyncio.to_thread(
             _http_exchange, "127.0.0.1", u_ep["port"], "GET", "/api/s/default/stat/device"
         )
-        assert status == 200 and len(dev_list["data"]) == 2
+        assert status == 200 and len(dev_list["data"]) == 3
 
-        # Explicitly enable AV Matrix & test UDP + TCP DSP
+        # Explicitly enable AV Matrix & test Control4 UDP + Episode TCP DSP
         status, _ = await asyncio.to_thread(
             _http_exchange, "127.0.0.1", orch.port, "POST", "/api/packs/av_matrix/enable"
         )
@@ -268,7 +268,7 @@ async def test_vendor_packs_opt_in_and_orchestrator_lifecycle(tmp_path: Path) ->
         )
         assert status == 201
         reply = await asyncio.to_thread(
-            _udp_exchange, "127.0.0.1", av_udp["port"], b"0s2a01 c4.amp.outvol 1 55\r\n"
+            _udp_exchange, "127.0.0.1", av_udp["port"], b"0s2a01 c4.amp.out 01 02\r\n"
         )
         assert reply.startswith(b"0r2a01 e00")
 
@@ -381,3 +381,323 @@ def test_tools_export_bundle_and_privacy_leak_scanner(tmp_path: Path) -> None:
     )
     kinds = {f["kind"] for f in scan_text(sample, "synthetic.py")}
     assert {"tailscale_cgnat_ip", "public_ipv4", "real_mac_address", "github_token"} == kinds
+
+
+def _https_exchange(
+    host: str, port: int, method: str, path: str, body: dict | None = None
+) -> tuple[int, dict[str, str], dict]:
+    import ssl
+
+    raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+    req = (
+        f"{method} {path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(raw_body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("latin-1") + raw_body
+    ctx = ssl._create_unverified_context()
+    with socket.create_connection((host, port), timeout=3) as raw_sock:
+        with ctx.wrap_socket(raw_sock, server_hostname=host) as sock:
+            sock.sendall(req)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+    resp_raw = b"".join(chunks)
+    head_raw, payload = resp_raw.split(b"\r\n\r\n", 1)
+    head_lines = head_raw.decode("latin-1").split("\r\n")
+    status = int(head_lines[0].split(" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in head_lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, json.loads(payload.decode("utf-8")) if payload else {}
+
+
+@pytest.mark.asyncio
+async def test_snmp_v3_snmprec_poe_coupling_and_fault_drop() -> None:
+    from pysnmp.hlapi.v3arch.asyncio import (
+        CommunityData,
+        ContextData,
+        Integer32,
+        ObjectIdentity,
+        ObjectType,
+        SnmpEngine,
+        UdpTransportTarget,
+        UsmUserData,
+        get_cmd,
+        set_cmd,
+        usmAesCfb128Protocol,
+        usmHMACSHAAuthProtocol,
+    )
+
+    from simulators.base import NetworkAllocator
+    from simulators.packs.snmp_pack import SnmpSimulatorPack
+
+    alloc = NetworkAllocator(mode="port_multiplex", bind_host="127.0.0.1")
+    pack = SnmpSimulatorPack()
+    await pack.start(alloc)
+    try:
+        ep = await pack.spawn_device("managed_switch_24p", "Core Switch", {"port": 0})
+        assert ep.state["v3_enabled"] is True
+
+        # Load typed .snmprec snapshot
+        loaded = await pack.load_snapshot(
+            {
+                "snmprec": (
+                    "1.3.6.1.4.1.99999.1.0|64|10.250.9.9\n"
+                    "1.3.6.1.4.1.99999.2.0|70|9876543210\n"
+                    "1.3.6.1.4.1.99999.3.0|66|42\n"
+                )
+            }
+        )
+        assert loaded == 3
+
+        cli_eng = SnmpEngine()
+        target = await UdpTransportTarget.create(("127.0.0.1", ep.port), timeout=2, retries=0)
+
+        # SNMPv3 USM SHA+AES GET sysName + custom Counter64
+        v3_auth = UsmUserData(
+            "simadmin",
+            authKey="simauthpass123",
+            privKey="simprivpass123",
+            authProtocol=usmHMACSHAAuthProtocol,
+            privProtocol=usmAesCfb128Protocol,
+        )
+        err_ind, err_stat, _, vbs = await get_cmd(
+            cli_eng,
+            v3_auth,
+            target,
+            ContextData(),
+            ObjectType(ObjectIdentity("1.3.6.1.2.1.1.5.0")),
+            ObjectType(ObjectIdentity("1.3.6.1.4.1.99999.2.0")),
+        )
+        assert not err_ind and not err_stat
+        assert str(vbs[0][1]) == "Core Switch"
+        assert int(vbs[1][1]) == 9876543210
+
+        # SNMPv2c SET ifAdminStatus=2 couples ifOperStatus=2
+        err_ind, err_stat, _, _ = await set_cmd(
+            cli_eng,
+            CommunityData("public"),
+            target,
+            ContextData(),
+            ObjectType(ObjectIdentity("1.3.6.1.2.1.2.2.1.7.1"), Integer32(2)),
+        )
+        assert not err_ind and not err_stat
+        _, _, _, vbs = await get_cmd(
+            cli_eng,
+            CommunityData("public"),
+            target,
+            ContextData(),
+            ObjectType(ObjectIdentity("1.3.6.1.2.1.2.2.1.8.1")),
+        )
+        assert int(vbs[0][1]) == 2
+
+        # PoE disable updates port draw & chassis consumption
+        before_poe = ep.state["poe_used_w"]
+        await set_cmd(
+            cli_eng,
+            CommunityData("public"),
+            target,
+            ContextData(),
+            ObjectType(ObjectIdentity("1.3.6.1.2.1.105.1.1.1.3.1.1"), Integer32(2)),
+        )
+        assert ep.state["poe_used_w"] <= before_poe
+
+        # Fault injection: CPU, temp, ARP/FDB inject + remove
+        await pack.update_device(
+            ep.device_id,
+            {
+                "cpu_pct": 88.5,
+                "temp_c": 61,
+                "arp_fdb_inject": {"mac": "02:00:00:00:99:01", "ip": "10.250.1.99", "if_index": 3, "vlan": 10},
+            },
+        )
+        assert ep.state["cpu_pct"] in (88.0, 89.0)
+        assert ep.state["temp_c"] == 61
+        await pack.update_device(ep.device_id, {"arp_fdb_remove": {"mac": "02:00:00:00:99:01", "ip": "10.250.1.99"}})
+
+        # Offline fault silently drops packets
+        await pack.update_device(ep.device_id, {"online": False})
+        err_ind, _, _, _ = await get_cmd(
+            cli_eng,
+            CommunityData("public"),
+            target,
+            ContextData(),
+            ObjectType(ObjectIdentity("1.3.6.1.2.1.1.5.0")),
+        )
+        assert bool(err_ind)
+    finally:
+        await pack.stop()
+
+
+@pytest.mark.asyncio
+async def test_control4_episode_sddp_wire_protocols() -> None:
+    from simulators.base import NetworkAllocator
+    from simulators.packs.av_matrix_pack import AvMatrixSimulatorPack
+
+    alloc = NetworkAllocator(mode="port_multiplex", bind_host="127.0.0.1")
+    pack = AvMatrixSimulatorPack()
+    await pack.start(alloc)
+    try:
+        # 1. Control4 8-zone amp
+        c4 = await pack.spawn_device("c4_8zone_amp", "Lab C4 Amp", {"port": 0, "strict_seq_drop": True})
+        assert b"c4:amp" in pack._c4_instances[c4.device_id][2].build_sddp_response()
+
+        sy_info = await asyncio.to_thread(_udp_exchange, "127.0.0.1", c4.port, b"0g2a01 c4.sy.info\r\n")
+        assert b"0r2a01 000 c4.sy.info" in sy_info and b"c4-16amp3-b" in sy_info
+
+        r_out = await asyncio.to_thread(_udp_exchange, "127.0.0.1", c4.port, b"0s2a02 c4.amp.out 01 02\r\n")
+        assert r_out.startswith(b"0r2a02 e00")
+        r_vol = await asyncio.to_thread(_udp_exchange, "127.0.0.1", c4.port, b"0s2a03 c4.amp.chvol 01 db\r\n")
+        assert r_vol.startswith(b"0r2a03 e00")
+        r_trb = await asyncio.to_thread(_udp_exchange, "127.0.0.1", c4.port, b"0s2a04 c4.amp.trebgain 01 fd\r\n")
+        assert r_trb.startswith(b"0r2a04 e00")
+        assert c4.state["zones"]["1"]["source"] == 2
+        assert c4.state["zones"]["1"]["volume_pct"] == 64  # 0xdb (219) - 155
+        assert c4.state["zones"]["1"]["treble"] == -3  # signed 0xfd
+
+        bulk_vol = await asyncio.to_thread(_udp_exchange, "127.0.0.1", c4.port, b"0g2a05 c4.amp.avol\r\n")
+        assert b"0r2a05 000 c4.amp.avol db " in bulk_vol
+
+        # Duplicate sequence silently drops when strict_seq_drop=True
+        with pytest.raises(socket.timeout):
+            await asyncio.to_thread(_udp_exchange, "127.0.0.1", c4.port, b"0s2a04 c4.amp.trebgain 01 00\r\n")
+
+        # 2. Control4 16-zone matrix switch
+        sw = await pack.spawn_device("c4_16zams_matrix", "Lab 16ZAMS", {"port": 0})
+        r_sw = await asyncio.to_thread(_udp_exchange, "127.0.0.1", sw.port, b"0s1701 c4.asw.out 0a 03\r\n")
+        assert r_sw.startswith(b"0r1701 e00")
+        assert sw.state["zones"]["10"]["source"] == 3
+
+        # 3. Episode Response DSP (\x00-framed TCP JSON)
+        ep_amp = await pack.spawn_device("ea_rsp_12d", "Lab Episode DSP", {"port": 0})
+        assert b"episode:amp" in pack._ep_instances[ep_amp.device_id][1].build_sddp_response()
+
+        reader, writer = await asyncio.open_connection("127.0.0.1", ep_amp.port)
+
+        async def _send_ep(obj: dict) -> dict:
+            writer.write((json.dumps(obj) + "\x00").encode("utf-8"))
+            await writer.drain()
+            return json.loads((await reader.readline()).decode("utf-8"))
+
+        # Unauthenticated returns 402
+        assert (await _send_ep({"type": "get_ampname"}))["status"] == 402
+        assert (await _send_ep({"type": "login", "username": "episode", "password": ""}))["status"] == 200
+        assert (await _send_ep({"type": "get_ampname"}))["value"] == "EA-RSP-12D-100"
+        assert (await _send_ep({"type": "set_outputsource1", "value": [{"index": 0, "value": "1"}]}))["status"] == 200
+        assert (await _send_ep({"type": "set_outputvol", "value": [{"index": 0, "value": "55"}]}))["status"] == 200
+        assert (await _send_ep({"type": "set_dsppreset", "value": [{"index": 0, "value": "Rock"}]}))["status"] == 200
+        assert (await _send_ep({"type": "get_outputvol"}))["value"][0]["value"] == "55"
+        assert (await _send_ep({"type": "get_dsppreset"}))["value"][0]["value"] == "Rock"
+        # Standby returns status 700
+        assert (await _send_ep({"type": "set_powerstatus", "value": "0"}))["status"] == 200
+        assert (await _send_ep({"type": "get_powerstatus"}))["status"] == 700
+        assert (await _send_ep({"type": "get_outputvol"}))["status"] == 700
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        await pack.stop()
+
+
+@pytest.mark.asyncio
+async def test_unifi_https_proxy_wss_and_mesh_cascade() -> None:
+    import base64
+    import ssl
+
+    from simulators.base import NetworkAllocator
+    from simulators.packs.unifi_pack import UniFiSimulatorPack
+
+    alloc = NetworkAllocator(mode="port_multiplex", bind_host="127.0.0.1")
+    pack = UniFiSimulatorPack()
+    await pack.start(alloc)
+    try:
+        ep = await pack.spawn_device("unifi_controller", "Lab UniFi", {"port": 0, "https_port": 0})
+        assert ep.state["tls_enabled"] is True
+        https_port = ep.state["https_port"]
+
+        # UniFi OS HTTPS login with cookie + CSRF token
+        status, hdrs, login = await asyncio.to_thread(
+            _https_exchange,
+            "127.0.0.1",
+            https_port,
+            "POST",
+            "/proxy/network/api/auth/login",
+            {"username": "admin", "password": "secret"},
+        )
+        assert status == 200 and login["isSuperAdmin"] is True
+        assert "unifises=" in hdrs.get("set-cookie", "")
+        assert "x-csrf-token" in hdrs
+
+        status, _, sites = await asyncio.to_thread(_https_exchange, "127.0.0.1", https_port, "GET", "/api/self/sites")
+        assert status == 200 and sites["data"][0]["name"] == "default"
+
+        status, _, wlans = await asyncio.to_thread(
+            _https_exchange,
+            "127.0.0.1",
+            https_port,
+            "PUT",
+            "/proxy/network/api/s/default/rest/wlanconf/wlan_guest",
+            {"enabled": False},
+        )
+        assert status == 200 and wlans["data"][0]["enabled"] is False
+
+        # Connect RFC 6455 WebSocket over TLS and receive live sta:sync event
+        ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        ssl_ctx = ssl._create_unverified_context()
+        reader, writer = await asyncio.open_connection("127.0.0.1", https_port, ssl=ssl_ctx)
+        writer.write(
+            (
+                "GET /proxy/network/wss/s/default/events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{https_port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("latin-1")
+        )
+        await writer.drain()
+        hs = await reader.readuntil(b"\r\n\r\n")
+        assert b"101 Switching Protocols" in hs
+
+        # Trigger stamgr block-sta and confirm WS event + client removal from stat/sta
+        status, _, _ = await asyncio.to_thread(
+            _https_exchange,
+            "127.0.0.1",
+            https_port,
+            "POST",
+            "/proxy/network/api/s/default/cmd/stamgr",
+            {"cmd": "block-sta", "mac": "02:00:00:00:02:03"},
+        )
+        assert status == 200
+        b1, b2 = await asyncio.wait_for(reader.readexactly(2), timeout=3)
+        assert (b1 & 0x0F) == 1
+        flen = b2 & 0x7F
+        if flen == 126:
+            (flen,) = struct.unpack("!H", await reader.readexactly(2))
+        ws_payload = json.loads((await reader.readexactly(flen)).decode("utf-8"))
+        assert ws_payload["meta"]["message"] == "sta:sync"
+        writer.close()
+        await writer.wait_closed()
+
+        # Wireless mesh cascade: Lab AP Main (01:01) offline drops mesh child Lab AP Garage (01:03) & clients
+        await pack.update_device(ep.device_id, {"ap_state": {"mac": "02:00:00:00:01:01", "online": False}})
+        status, _, devs = await asyncio.to_thread(
+            _https_exchange, "127.0.0.1", https_port, "GET", "/proxy/network/api/s/default/stat/device"
+        )
+        states = {d["mac"]: d["state"] for d in devs["data"]}
+        assert states["02:00:00:00:01:01"] == 0
+        assert states["02:00:00:00:01:03"] == 0  # mesh child cascaded offline
+        assert states["02:00:00:00:01:02"] == 1  # wired sibling stays online
+        status, _, sta = await asyncio.to_thread(
+            _https_exchange, "127.0.0.1", https_port, "GET", "/proxy/network/api/s/default/stat/sta"
+        )
+        # Only 02:04 on AP Upstairs remains (02:03 blocked; 01:01 & 01:03 offline)
+        assert [c["mac"] for c in sta["data"]] == ["02:00:00:00:02:04"]
+    finally:
+        await pack.stop()
