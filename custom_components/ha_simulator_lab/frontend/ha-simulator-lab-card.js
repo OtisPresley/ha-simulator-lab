@@ -48,6 +48,7 @@ class HaSimulatorLabStudio extends HTMLElement {
     this._filterQuery = "";
     this._camRev = 0;
     this._exportText = "";
+    this._importText = "";
     this._confirmReset = false;
     this._confirmResetTimer = null;
     this._addModalOpen = false;
@@ -127,7 +128,8 @@ class HaSimulatorLabStudio extends HTMLElement {
     clearTimeout(this._toastTimer);
     this._toastTimer = setTimeout(() => {
       this._toast = null;
-      this._render();
+      const toastEl = this.shadowRoot?.querySelector(".toast");
+      if (toastEl) toastEl.remove();
     }, 3500);
     this._render();
   }
@@ -315,8 +317,8 @@ class HaSimulatorLabStudio extends HTMLElement {
           this._confirmResetTimer = setTimeout(() => {
             this._confirmReset = false;
             this._render();
-          }, 4000);
-          this._showToast("Click again within 4s to remove all virtual devices", "warn");
+          }, 8000);
+          this._showToast("Click again within 8s to remove all virtual HA devices", "warn");
           return;
         }
         this._confirmReset = false;
@@ -384,13 +386,14 @@ class HaSimulatorLabStudio extends HTMLElement {
       if (action === "import-profile") {
         const replace = btn.getAttribute("data-replace") === "true";
         const box = this.shadowRoot.querySelector('textarea[data-role="import-json"]');
-        const raw = (box?.value || "").trim();
+        const raw = (box?.value ?? this._importText ?? "").trim();
         if (!raw) {
           this._showToast("Paste a profile JSON first", "warn");
           return;
         }
         const profile = JSON.parse(raw);
         const res = await this._ws("import_profile", { profile, replace });
+        this._importText = "";
         this._showToast(
           `Imported ${num(res.devices_created)} devices (+${num(res.areas_created)} rooms)`,
           "success"
@@ -973,6 +976,11 @@ class HaSimulatorLabStudio extends HTMLElement {
         if (dom) {
           if (el.checked) this._cloneDomains.add(dom);
           else this._cloneDomains.delete(dom);
+          const countEl = this.shadowRoot?.querySelector('[data-role="clone-domain-count"]');
+          if (countEl) {
+            const total = (this._data?.cloneable_domains || []).length;
+            countEl.textContent = `Domains (${this._cloneDomains.size}/${total}):`;
+          }
         }
         return;
       }
@@ -1063,6 +1071,8 @@ class HaSimulatorLabStudio extends HTMLElement {
       this._cloneUrl = el.value;
     } else if (action === "clone-token") {
       this._cloneToken = el.value;
+    } else if (action === "import-json") {
+      this._importText = el.value;
     } else if (action === "filter-query") {
       const selStart = el.selectionStart;
       const selEnd = el.selectionEnd;
@@ -1490,7 +1500,7 @@ class HaSimulatorLabStudio extends HTMLElement {
             <label><input type="checkbox" data-action="clone-replace" ${this._cloneReplace ? "checked" : ""} /> Replace existing virtual devices</label>
           </div>
           <div class="toolbar" style="margin:10px 0 6px">
-            <span class="muted">Domains (${this._cloneDomains.size}/${domains.length}):</span>
+            <span class="muted" data-role="clone-domain-count">Domains (${this._cloneDomains.size}/${domains.length}):</span>
             <button class="btn sm" data-action="clone-domains-all">All</button>
             <button class="btn sm" data-action="clone-domains-none">None</button>
           </div>
@@ -1728,7 +1738,7 @@ class HaSimulatorLabStudio extends HTMLElement {
         const zonesObj = st.zones && typeof st.zones === "object" ? st.zones : {};
         const zoneEntries = Object.entries(zonesObj).sort((a, b) => num(a[0]) - num(b[0]));
         const expanded = this._expandedAvZones.has(d.device_id);
-        const visibleZones = expanded ? zoneEntries : zoneEntries.slice(0, 4);
+        const visibleZones = expanded ? zoneEntries : zoneEntries.slice(0, 8);
         const maxSrc = Math.max(1, num(st.zone_count, zoneEntries.length));
         extraHtml = `
           <div class="pill-list">
@@ -1742,7 +1752,7 @@ class HaSimulatorLabStudio extends HTMLElement {
               ? `<div class="sub-section">
                   <div class="sub-head">
                     <span>Zones (${zoneEntries.length})</span>
-                    ${zoneEntries.length > 4 ? `<button class="btn sm" data-action="toggle-av-zones" data-device-id="${escapeHtml(d.device_id)}">${expanded ? "Collapse" : `Show all ${zoneEntries.length}`}</button>` : ""}
+                    ${zoneEntries.length > 8 ? `<button class="btn sm" data-action="toggle-av-zones" data-device-id="${escapeHtml(d.device_id)}">${expanded ? "Collapse" : `Show all ${zoneEntries.length}`}</button>` : ""}
                   </div>
                   <div class="sub-list">
                     ${visibleZones
@@ -2075,11 +2085,11 @@ class HaSimulatorLabStudio extends HTMLElement {
         <div class="panel">
           <h3>Import Profile JSON</h3>
           <p class="muted">Paste any exported profile JSON to merge into or replace your current virtual devices.</p>
-          <textarea class="json-box" data-role="import-json" placeholder='{"schema_version": 1, "floors": [], "areas": [], "devices": []}'></textarea>
+          <textarea class="json-box" data-role="import-json" data-action="import-json" placeholder='{"schema_version": 1, "floors": [], "areas": [], "devices": []}'>${escapeHtml(this._importText)}</textarea>
           <div class="btn-row" style="margin-top:10px">
             <button class="btn ok" data-action="import-profile" data-replace="false">Merge Import</button>
             <button class="btn warn" data-action="import-profile" data-replace="true">Replace All & Import</button>
-            <button class="btn danger" data-action="reset-devices">${this._confirmReset ? "Confirm Reset All?" : "Reset All Devices"}</button>
+            <button class="btn danger" data-action="reset-devices">${this._confirmReset ? "Confirm Reset Virtual Devices?" : "Reset Virtual HA Devices"}</button>
           </div>
         </div>
       </div>
