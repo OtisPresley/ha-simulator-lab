@@ -1,5 +1,5 @@
 name: HA Simulator Lab Orchestrator
-version: "0.1.0"
+version: "0.1.0-beta.1"
 slug: ha_simulator_orchestrator
 description: Pluggable protocol simulator orchestrator (MQTT, HTTP/REST, mDNS/SSDP, Modbus, SNMP, plus opt-in vendor packs).
 url: https://github.com/OtisPresley/ha-simulator-lab

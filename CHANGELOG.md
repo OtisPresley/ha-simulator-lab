@@ -2,7 +2,7 @@
 
 All notable changes to **HA Simulator Lab** will be documented in this file.
 
-## [0.1.0] - 2026-12-30
+## [0.1.0-beta.1] - 2026-12-30
 
 ### ✨ Added
 - Initial standalone HACS-installable Home Assistant integration (`ha_simulator_lab`) with zero external dependencies.
@@ -24,3 +24,6 @@ All notable changes to **HA Simulator Lab** will be documented in this file.
 - Full Studio UI parity in `ha-simulator-lab-card.js`: interactive SNMP port/PoE/`+25 Err` controls, Control4/Episode zone controls, UniFi AP/client online & roaming controls, chaos/presence engine controls, 1-click Scenarios, Smart IPAM preview, Recent Events strip, and **"Load into Pack"** on Saved Protocol Snapshots.
 - Central HTTP orchestrator (`simulators/orchestrator.py`), HA OS add-on (`ha_simulator_orchestrator/` + `repository.yaml`), isolated `docker-compose.yml` with `./mounts/custom_components/`, admin-gated orchestrator WS proxy, and **Protocol Packs** tab in the Studio UI.
 - CLI tools (`tools/export_ha_bundle.py`, `tools/check_privacy_leaks.py`, `tools/bootstrap_oci_vm.sh`), CI privacy-leak check job, and OCI Always Free + Tailscale cloud setup guide (`docs/cloud-oci-tailscale.md`).
+
+### 🐛 Fixed
+- Studio UI live-tested polish: instant `Domains (X/13):` checkbox counter update in **Clone & Import**, 8-zone default display on **AV Matrix** cards (matching SNMP port rows), controlled profile import textarea that preserves pasted JSON across re-renders, non-destructive in-place toast dismissal, and an 8-second two-step reset confirmation labeled **Reset Virtual HA Devices**.
