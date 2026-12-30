@@ -50,6 +50,19 @@ class HaSimulatorLabStudio extends HTMLElement {
     };
     this._genDist = "even";
     this._genSeed = "";
+    this._cloneUrl = "";
+    this._cloneToken = "";
+    this._cloneAnonymize = true;
+    this._cloneReplace = false;
+    this._cloneDomains = new Set();
+    this._cloneDomainsInit = false;
+    this._cloneResult = null;
+    this._cloneBusy = false;
+    this._uploadFiles = [];
+    this._uploadAnonymize = true;
+    this._uploadReplace = false;
+    this._uploadResult = null;
+    this._uploadBusy = false;
     this._eventsBound = false;
   }
 
@@ -97,6 +110,10 @@ class HaSimulatorLabStudio extends HTMLElement {
     }
     try {
       this._data = await this._ws("get_state");
+      if (!this._cloneDomainsInit && Array.isArray(this._data?.cloneable_domains)) {
+        this._cloneDomains = new Set(this._data.cloneable_domains);
+        this._cloneDomainsInit = true;
+      }
     } catch (err) {
       this._error = err?.message || String(err);
     } finally {
@@ -262,6 +279,100 @@ class HaSimulatorLabStudio extends HTMLElement {
         await this._loadState(true);
         return;
       }
+      if (action === "clone-domains-all") {
+        this._cloneDomains = new Set(this._data?.cloneable_domains || []);
+        this._render();
+        return;
+      }
+      if (action === "clone-domains-none") {
+        this._cloneDomains = new Set();
+        this._render();
+        return;
+      }
+      if (action === "run-clone") {
+        const dryRun = btn.getAttribute("data-dry-run") === "true";
+        const haUrl = this._cloneUrl.trim();
+        const token = this._cloneToken.trim();
+        if (!haUrl || !token) {
+          this._showToast("Enter both Home Assistant URL and access token", "warn");
+          return;
+        }
+        this._cloneBusy = true;
+        this._render();
+        try {
+          const res = await this._ws("clone_live_ha", {
+            ha_url: haUrl,
+            token,
+            domains: [...this._cloneDomains],
+            anonymize: this._cloneAnonymize,
+            replace: this._cloneReplace,
+            dry_run: dryRun,
+          });
+          this._cloneResult = res;
+          if (!dryRun) {
+            this._cloneToken = "";
+            this._showToast(
+              `Cloned ${num(res.imported?.devices_created)} devices (${res.registry_source})`,
+              "success"
+            );
+            await this._loadState(true);
+          } else {
+            this._showToast(
+              `Preview ready: ${num(res.summary?.devices)} devices found`,
+              "info"
+            );
+          }
+        } finally {
+          this._cloneBusy = false;
+          this._render();
+        }
+        return;
+      }
+      if (action === "run-file-import") {
+        const dryRun = btn.getAttribute("data-dry-run") === "true";
+        if (!this._uploadFiles.length) {
+          this._showToast("Select one or more JSON files first", "warn");
+          return;
+        }
+        this._uploadBusy = true;
+        this._render();
+        try {
+          const res = await this._ws("import_files", {
+            files: this._uploadFiles,
+            domains: [...this._cloneDomains],
+            anonymize: this._uploadAnonymize,
+            replace: this._uploadReplace,
+            dry_run: dryRun,
+          });
+          this._uploadResult = res;
+          if (dryRun) {
+            this._showToast(
+              `Preview ready: ${num(res.detected_files?.length)} files analyzed`,
+              "info"
+            );
+          } else {
+            const devCreated = num(res.imported?.devices_created);
+            const snapCount = num(res.saved_snapshots?.length);
+            this._showToast(
+              `Imported ${devCreated} devices, ${snapCount} protocol snapshots`,
+              "success"
+            );
+            await this._loadState(true);
+          }
+        } finally {
+          this._uploadBusy = false;
+          this._render();
+        }
+        return;
+      }
+      if (action === "remove-snapshot") {
+        const snapId = btn.getAttribute("data-snapshot-id") || "";
+        if (!snapId) return;
+        await this._ws("remove_snapshot", { snapshot_id: snapId });
+        this._showToast("Removed protocol snapshot", "info");
+        await this._loadState(true);
+        return;
+      }
     } catch (err) {
       this._showToast(err?.message || String(err), "error");
     }
@@ -321,6 +432,42 @@ class HaSimulatorLabStudio extends HTMLElement {
         await this._loadState(true);
         return;
       }
+      if (action === "clone-anonymize") {
+        this._cloneAnonymize = Boolean(el.checked);
+        return;
+      }
+      if (action === "clone-replace") {
+        this._cloneReplace = Boolean(el.checked);
+        return;
+      }
+      if (action === "clone-domain") {
+        const dom = el.getAttribute("data-domain");
+        if (dom) {
+          if (el.checked) this._cloneDomains.add(dom);
+          else this._cloneDomains.delete(dom);
+        }
+        return;
+      }
+      if (action === "upload-anonymize") {
+        this._uploadAnonymize = Boolean(el.checked);
+        return;
+      }
+      if (action === "upload-replace") {
+        this._uploadReplace = Boolean(el.checked);
+        return;
+      }
+      if (action === "upload-files") {
+        const fileList = Array.from(el.files || []);
+        const loaded = [];
+        for (const f of fileList) {
+          const text = await f.text();
+          loaded.push({ filename: f.name, content: text });
+        }
+        this._uploadFiles = loaded;
+        this._uploadResult = null;
+        this._render();
+        return;
+      }
     } catch (err) {
       this._showToast(err?.message || String(err), "error");
     }
@@ -333,6 +480,10 @@ class HaSimulatorLabStudio extends HTMLElement {
       this._addForm[el.getAttribute("data-field")] = el.value;
     } else if (action === "gen-seed") {
       this._genSeed = el.value;
+    } else if (action === "clone-url") {
+      this._cloneUrl = el.value;
+    } else if (action === "clone-token") {
+      this._cloneToken = el.value;
     }
   }
 
@@ -557,6 +708,144 @@ class HaSimulatorLabStudio extends HTMLElement {
     `;
   }
 
+  _renderSummaryBox(res, isClone = false) {
+    if (!res) return "";
+    const sum = isClone ? res.summary : res.profile_summary;
+    const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+    const detected = Array.isArray(res.detected_files) ? res.detected_files : [];
+    const byPlat = sum?.by_platform ? Object.entries(sum.by_platform) : [];
+    return `
+      <div class="summary-box">
+        <div class="status-line">
+          <span class="badge ok">${res.dry_run ? "PREVIEW" : "IMPORTED"}</span>
+          ${isClone && res.registry_source ? `<span class="badge">${escapeHtml(res.registry_source)}</span>` : ""}
+          ${sum ? `<span><strong>${num(sum.devices)}</strong> devices • <strong>${num(sum.areas)}</strong> areas • <strong>${num(sum.floors)}</strong> floors • ${num(sum.skipped)} skipped</span>` : ""}
+          ${!isClone ? `<span><strong>${num(res.snapshots_count)}</strong> protocol snapshots</span>` : ""}
+        </div>
+        ${
+          byPlat.length
+            ? `<div class="pill-list">${byPlat
+                .map(([p, c]) => `<span class="pill">${escapeHtml(p)}: ${num(c)}</span>`)
+                .join("")}</div>`
+            : ""
+        }
+        ${
+          detected.length
+            ? `<div class="pill-list">${detected
+                .map(
+                  (f) =>
+                    `<span class="pill">${escapeHtml(f.filename)} → ${escapeHtml(f.protocol || f.kind)}${f.count !== undefined ? ` (${num(f.count)})` : ""}</span>`
+                )
+                .join("")}</div>`
+            : ""
+        }
+        ${
+          warnings.length
+            ? `<div class="muted warn-text" style="margin-top:6px">${warnings.map((w) => escapeHtml(w)).join(" • ")}</div>`
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  _renderImportTab() {
+    const domains = this._data?.cloneable_domains || [];
+    const snapshots = this._data?.snapshots || [];
+
+    return `
+      <div class="grid-two">
+        <div class="panel">
+          <h3>Live HA API Cloner</h3>
+          <p class="muted">Clone floors, areas, and devices from another Home Assistant instance. Your Long-Lived Access Token is kept strictly in memory and never saved.</p>
+          <div class="stack-form">
+            <label class="field">
+              <span>Home Assistant URL</span>
+              <input type="url" placeholder="http://homeassistant.local:8123" value="${escapeHtml(this._cloneUrl)}" data-action="clone-url" />
+            </label>
+            <label class="field">
+              <span>Ephemeral Long-Lived Access Token</span>
+              <input type="password" autocomplete="off" placeholder="Paste token (cleared after clone)" value="${escapeHtml(this._cloneToken)}" data-action="clone-token" />
+            </label>
+          </div>
+          <div class="check-row">
+            <label><input type="checkbox" data-action="clone-anonymize" ${this._cloneAnonymize ? "checked" : ""} /> Anonymize names, rooms & media</label>
+            <label><input type="checkbox" data-action="clone-replace" ${this._cloneReplace ? "checked" : ""} /> Replace existing virtual devices</label>
+          </div>
+          <div class="toolbar" style="margin:10px 0 6px">
+            <span class="muted">Domains (${this._cloneDomains.size}/${domains.length}):</span>
+            <button class="btn sm" data-action="clone-domains-all">All</button>
+            <button class="btn sm" data-action="clone-domains-none">None</button>
+          </div>
+          <div class="domain-grid">
+            ${domains
+              .map(
+                (dom) =>
+                  `<label class="dom-item"><input type="checkbox" data-action="clone-domain" data-domain="${escapeHtml(dom)}" ${this._cloneDomains.has(dom) ? "checked" : ""} /> ${escapeHtml(dom)}</label>`
+              )
+              .join("")}
+          </div>
+          <div class="btn-row" style="margin-top:12px">
+            <button class="btn" data-action="run-clone" data-dry-run="true" ${this._cloneBusy ? "disabled" : ""}>${this._cloneBusy ? "Working..." : "Preview Clone"}</button>
+            <button class="btn primary" data-action="run-clone" data-dry-run="false" ${this._cloneBusy ? "disabled" : ""}>Clone Now</button>
+          </div>
+          ${this._renderSummaryBox(this._cloneResult, true)}
+        </div>
+
+        <div class="panel">
+          <h3>File Importer (Registries & Snapshots)</h3>
+          <p class="muted">Upload HA <code>.storage/core.*_registry</code> JSONs, <code>states.json</code>, Simulator Lab profiles, or protocol snapshots (<code>snmp</code>, <code>unifi</code>, <code>mqtt</code>, <code>modbus</code>, <code>av_matrix</code>).</p>
+          <input type="file" multiple accept=".json,application/json" data-action="upload-files" style="width:100%;box-sizing:border-box;margin-top:8px" />
+          <div class="pill-list">
+            ${
+              this._uploadFiles.length
+                ? this._uploadFiles.map((f) => `<span class="pill">${escapeHtml(f.filename)}</span>`).join("")
+                : `<span class="muted">No files selected yet.</span>`
+            }
+          </div>
+          <div class="check-row" style="margin-top:10px">
+            <label><input type="checkbox" data-action="upload-anonymize" ${this._uploadAnonymize ? "checked" : ""} /> Anonymize IPs, MACs, SSIDs & names</label>
+            <label><input type="checkbox" data-action="upload-replace" ${this._uploadReplace ? "checked" : ""} /> Replace existing virtual devices</label>
+          </div>
+          <div class="btn-row" style="margin-top:12px">
+            <button class="btn" data-action="run-file-import" data-dry-run="true" ${this._uploadBusy ? "disabled" : ""}>${this._uploadBusy ? "Working..." : "Preview Files"}</button>
+            <button class="btn ok" data-action="run-file-import" data-dry-run="false" ${this._uploadBusy ? "disabled" : ""}>Import Files</button>
+          </div>
+          ${this._renderSummaryBox(this._uploadResult, false)}
+        </div>
+      </div>
+
+      <div class="panel" style="margin-top:16px">
+        <h3>Saved Protocol Snapshots (${snapshots.length})</h3>
+        <p class="muted">Scrubbed protocol captures stored locally for Phase 3 simulator packs.</p>
+        ${
+          snapshots.length === 0
+            ? `<div class="empty-box" style="margin-top:8px">No protocol snapshots imported yet.</div>`
+            : `<div class="device-grid" style="margin-top:10px">
+                ${snapshots
+                  .map(
+                    (s) => `
+                      <div class="dev-card">
+                        <div class="dev-head">
+                          <strong>${escapeHtml(s.name)}</strong>
+                          <span class="badge ok">${escapeHtml(s.protocol)}</span>
+                        </div>
+                        <div class="dev-meta">
+                          <code>${escapeHtml(s.source_filename)}</code>
+                          <span>${num(s.item_count)} items</span>
+                          ${s.anonymized ? `<span class="badge">anonymized</span>` : ""}
+                        </div>
+                        <div class="btn-row" style="margin-top:10px">
+                          <button class="btn sm danger" data-action="remove-snapshot" data-snapshot-id="${escapeHtml(s.id)}">Delete</button>
+                        </div>
+                      </div>`
+                  )
+                  .join("")}
+              </div>`
+        }
+      </div>
+    `;
+  }
+
   _renderProfilesTab() {
     return `
       <div class="grid-two">
@@ -638,6 +927,8 @@ class HaSimulatorLabStudio extends HTMLElement {
       body = this._renderBuilderTab();
     } else if (this._activeTab === "devices") {
       body = this._renderDevicesTab();
+    } else if (this._activeTab === "import") {
+      body = this._renderImportTab();
     } else {
       body = this._renderProfilesTab();
     }
@@ -688,6 +979,13 @@ class HaSimulatorLabStudio extends HTMLElement {
         .gen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 10px; }
         .gen-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12px; }
         .gen-item input { width: 56px; }
+        .stack-form { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+        .check-row { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: #cbd5e1; margin-top: 10px; }
+        .check-row label, .dom-item { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+        .domain-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 6px; font-size: 11px; color: #cbd5e1; }
+        .dom-item { background: var(--card); border: 1px solid var(--border); border-radius: 7px; padding: 5px 8px; }
+        .summary-box { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--card); border: 1px solid rgba(56,189,248,0.3); font-size: 12px; }
+        .warn-text { color: #fcd34d; }
         .json-box { width: 100%; height: 220px; box-sizing: border-box; margin-top: 10px; font-family: monospace; font-size: 11px; }
         .empty-box { padding: 24px; text-align: center; background: var(--panel); border: 1px dashed var(--border); border-radius: 12px; color: #94a3b8; }
         .empty-box.err { color: #fca5a5; border-color: rgba(239,68,68,0.5); }
@@ -715,6 +1013,7 @@ class HaSimulatorLabStudio extends HTMLElement {
         <div class="tabs">
           <button class="tab-btn ${this._activeTab === "builder" ? "active" : ""}" data-action="tab" data-tab="builder">Home Builder</button>
           <button class="tab-btn ${this._activeTab === "devices" ? "active" : ""}" data-action="tab" data-tab="devices">Virtual Devices</button>
+          <button class="tab-btn ${this._activeTab === "import" ? "active" : ""}" data-action="tab" data-tab="import">Clone & Import</button>
           <button class="tab-btn ${this._activeTab === "profiles" ? "active" : ""}" data-action="tab" data-tab="profiles">Profiles</button>
         </div>
         ${body}

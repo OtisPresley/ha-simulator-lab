@@ -7,6 +7,7 @@ live state updates, registry cleanup, and portable JSON profile export/import.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import random
 import re
@@ -102,6 +103,7 @@ class VirtualHomeManager:
         )
         self._devices: dict[str, dict[str, Any]] = {}
         self._settings: dict[str, Any] = {"default_ssid": default_ssid}
+        self._snapshots: dict[str, dict[str, Any]] = {}
         self._platform_adders: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._entity_listeners: dict[str, Callable[[], None]] = {}
 
@@ -115,15 +117,22 @@ class VirtualHomeManager:
         if isinstance(raw, dict):
             devices = raw.get("devices")
             settings = raw.get("settings")
+            snapshots = raw.get("snapshots")
             self._devices = copy.deepcopy(devices) if isinstance(devices, dict) else {}
             if isinstance(settings, dict):
                 self._settings.update(copy.deepcopy(settings))
+            self._snapshots = copy.deepcopy(snapshots) if isinstance(snapshots, dict) else {}
         else:
             self._devices = {}
+            self._snapshots = {}
 
     async def _async_save(self) -> None:
         await self._store.async_save(
-            {"devices": self._devices, "settings": self._settings}
+            {
+                "devices": self._devices,
+                "settings": self._settings,
+                "snapshots": self._snapshots,
+            }
         )
 
     async def async_set_default_ssid(self, ssid: str) -> None:
@@ -683,3 +692,82 @@ class VirtualHomeManager:
             "devices_created": created_count,
             "devices_skipped": skipped_count,
         }
+
+    # ------------------------------------------------------------------
+    # Protocol Snapshot Persistence
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_snapshot_id(snapshot_id: str) -> str:
+        raw_id = str(snapshot_id or "").strip()
+        if not raw_id or raw_id != os.path.basename(raw_id) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_id):
+            raise ValueError("Invalid snapshot_id")
+        return raw_id
+
+    @staticmethod
+    def _resolve_snapshot_path(base_dir_raw: str, raw_id: str) -> str:
+        """Resolve a contained filesystem path for a snapshot JSON payload (executor-only)."""
+        base_dir = os.path.realpath(base_dir_raw)
+        target = os.path.realpath(os.path.join(base_dir, f"{raw_id}.json"))
+        if not target.startswith(base_dir + os.sep):
+            raise ValueError("Snapshot path escaped storage directory")
+        return target
+
+    @callback
+    def list_snapshots(self) -> list[dict[str, Any]]:
+        """Return metadata for all saved protocol snapshots."""
+        return sorted(
+            [copy.deepcopy(meta) for meta in self._snapshots.values()],
+            key=lambda s: s.get("created_at", 0),
+            reverse=True,
+        )
+
+    async def async_save_snapshot(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Defensively scrub secrets, persist payload to disk, and store metadata."""
+        from .cloner import scrub_secrets
+
+        if not isinstance(snapshot, dict):
+            raise ValueError("Snapshot must be an object")
+        raw_id = self._validate_snapshot_id(str(snapshot.get("id") or f"snap_{uuid.uuid4().hex[:10]}"))
+        base_dir_raw = self.hass.config.path(".storage", DOMAIN, "snapshots")
+        payload = scrub_secrets(snapshot.get("payload", {}))
+
+        def _write_file() -> None:
+            snap_path = self._resolve_snapshot_path(base_dir_raw, raw_id)
+            os.makedirs(os.path.dirname(snap_path), exist_ok=True)
+            with open(snap_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+
+        await self.hass.async_add_executor_job(_write_file)
+
+        meta = {
+            "id": raw_id,
+            "name": str(snapshot.get("name") or raw_id).strip(),
+            "protocol": str(snapshot.get("protocol") or "generic").strip().lower(),
+            "source_filename": os.path.basename(str(snapshot.get("source_filename") or f"{raw_id}.json")),
+            "anonymized": bool(snapshot.get("anonymized", False)),
+            "item_count": int(snapshot.get("item_count", 0)),
+            "created_at": int(snapshot.get("created_at") or time.time()),
+        }
+        self._snapshots[raw_id] = meta
+        await self._async_save()
+        return copy.deepcopy(meta)
+
+    async def async_remove_snapshot(self, snapshot_id: str) -> dict[str, Any]:
+        """Remove snapshot metadata and delete its stored payload file."""
+        raw_id = self._validate_snapshot_id(snapshot_id)
+        if raw_id not in self._snapshots:
+            raise KeyError(f"Unknown snapshot: {raw_id}")
+        base_dir_raw = self.hass.config.path(".storage", DOMAIN, "snapshots")
+        self._snapshots.pop(raw_id, None)
+        await self._async_save()
+
+        def _delete_file() -> bool:
+            snap_path = self._resolve_snapshot_path(base_dir_raw, raw_id)
+            if os.path.isfile(snap_path):
+                os.remove(snap_path)
+                return True
+            return False
+
+        deleted_file = await self.hass.async_add_executor_job(_delete_file)
+        return {"deleted": raw_id, "deleted_file": deleted_file}

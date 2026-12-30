@@ -4,7 +4,7 @@ A generic, vendor-agnostic Home Assistant development and simulation sandbox.
 
 Build complete virtual smart homes directly inside Home Assistant—zero YAML editing, zero restarts, zero bundled personal data, and full support for **13 native Home Assistant entity platforms**.
 
-> **Status:** Phase 1 complete (standalone HACS-installable virtual smart home core). Phase 2 (Live HA API Cloner) and Phase 3 (pluggable protocol simulator packs, HA OS add-on, and isolated `docker compose` stack) are next.
+> **Status:** Phases 1 & 2 complete (standalone virtual smart home core, Live HA API Cloner, and Registry/Snapshot File Importer). Phase 3 (pluggable protocol simulator packs, HA OS add-on, and isolated `docker compose` stack) is next.
 
 ## Features
 
@@ -13,6 +13,8 @@ Build complete virtual smart homes directly inside Home Assistant—zero YAML ed
 - **Bulk Procedural Device Generator:** Spawn *N* devices per type distributed **evenly** or **randomly** across rooms with context-aware names and optional deterministic seeds.
 - **Procedural Virtual Cameras:** Stylized room scenes rendered on the fly with Pillow (day/night skies, live timestamp & `LIVE`/`REC` HUD, and `motion`/`person`/`pet`/`package`/`vehicle` detection overlays) — zero bundled image assets, plus optional custom JPEG overrides in `.storage/ha_simulator_lab/media/`.
 - **Dynamic Household Activity Simulator:** Simulates room-to-room movement across your generated motion sensors, lights, and cameras.
+- **Live HA API Cloner (Phase 2):** Clone floors, areas, and devices from another Home Assistant instance using an SSRF-safe URL and ephemeral Long-Lived Access Token (never logged, stored, or returned), with domain filtering, dry-run preview, and optional anonymization.
+- **Registry & Protocol Snapshot File Importer (Phase 2):** Upload HA `.storage/core.*_registry` JSONs, `states.json`, Simulator Lab profiles, and protocol snapshots (`snmp`, `unifi`, `mqtt`, `modbus`, `http_rest`, `mdns_ssdp`, `av_matrix`) with automatic secret scrubbing and optional IP/MAC/SSID anonymization.
 - **Portable JSON Profiles:** Export, share, and re-import entire virtual homes (merge or replace).
 - **Studio Sidebar Panel & Lovelace Card:** Admin-gated control UI (`ha-simulator-lab-card.js`).
 

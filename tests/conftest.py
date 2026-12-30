@@ -114,6 +114,9 @@ if "homeassistant" not in sys.modules:
     ha_er = _ensure_mod("homeassistant.helpers.entity_registry")
     ha_er.async_get = lambda hass: None
 
+    ha_aiohttp = _ensure_mod("homeassistant.helpers.aiohttp_client")
+    ha_aiohttp.async_get_clientsession = lambda hass: None
+
     ha_ent = _ensure_mod("homeassistant.helpers.entity")
 
     class _Entity:

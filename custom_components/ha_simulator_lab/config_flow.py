@@ -28,11 +28,13 @@ _BLOCKED_METADATA_HOSTS = frozenset(
 )
 
 
-def validate_orchestrator_url(raw_url: str) -> str:
-    """Validate optional orchestrator URL; empty string enables standalone mode."""
+def validate_http_url(raw_url: str, *, allow_empty: bool = False) -> str:
+    """Validate an HTTP(S) URL against malformed inputs and link-local/metadata SSRF."""
     url = str(raw_url or "").strip()
     if not url:
-        return ""
+        if allow_empty:
+            return ""
+        raise ValueError("URL is required")
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError("URL scheme must be http or https")
@@ -58,6 +60,11 @@ def validate_orchestrator_url(raw_url: str) -> str:
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("Port must be between 1 and 65535")
     return url.rstrip("/")
+
+
+def validate_orchestrator_url(raw_url: str) -> str:
+    """Validate optional orchestrator URL; empty string enables standalone mode."""
+    return validate_http_url(raw_url, allow_empty=True)
 
 
 class HaSimulatorLabConfigFlow(ConfigFlow, domain=DOMAIN):

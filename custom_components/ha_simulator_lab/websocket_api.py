@@ -8,6 +8,12 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
+from .cloner import (
+    CLONEABLE_DOMAINS,
+    async_fetch_live_ha,
+    build_profile_from_ha_data,
+    parse_uploaded_files,
+)
 from .const import CAMERA_SCENES, DOMAIN, HOME_PRESETS, VIRTUAL_DEVICE_TEMPLATES
 
 
@@ -33,6 +39,9 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
         ws_export_profile,
         ws_import_profile,
         ws_update_household_sim,
+        ws_clone_live_ha,
+        ws_import_files,
+        ws_remove_snapshot,
     ):
         websocket_api.async_register_command(hass, cmd)
 
@@ -62,6 +71,8 @@ async def ws_get_state(
             "default_ssid": vmgr.default_ssid,
             "household_sim": rt["household_sim"].get_status(),
             "orchestrator_url": rt.get("orchestrator_url", ""),
+            "snapshots": vmgr.list_snapshots(),
+            "cloneable_domains": list(CLONEABLE_DOMAINS),
         },
     )
 
@@ -324,3 +335,148 @@ async def ws_update_household_sim(
             {k: v for k, v in msg.items() if k in ("enabled", "interval_seconds")}
         )
     connection.send_result(msg["id"], res)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/clone_live_ha",
+        vol.Required("ha_url"): str,
+        vol.Required("token"): str,
+        vol.Optional("domains"): list,
+        vol.Optional("anonymize", default=False): bool,
+        vol.Optional("replace", default=False): bool,
+        vol.Optional("dry_run", default=False): bool,
+        vol.Optional("max_devices", default=250): vol.Coerce(int),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_clone_live_ha(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Clone entities and registries from a live HA instance using an ephemeral token."""
+    rt = _get_runtime(hass)
+    if not rt:
+        connection.send_error(msg["id"], "not_configured", "HA Simulator Lab is not configured")
+        return
+    try:
+        fetched = await async_fetch_live_ha(
+            hass,
+            ha_url=msg["ha_url"],
+            token=msg["token"],
+        )
+        built = build_profile_from_ha_data(
+            states=fetched["states"],
+            floors=fetched["floors"],
+            areas=fetched["areas"],
+            devices=fetched["devices"],
+            entities=fetched["entities"],
+            domains=msg.get("domains"),
+            anonymize=bool(msg.get("anonymize", False)),
+            max_devices=int(msg.get("max_devices", 250)),
+            profile_name="Cloned HA Profile",
+        )
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_input", str(err))
+        return
+    except RuntimeError as err:
+        connection.send_error(msg["id"], "clone_failed", str(err))
+        return
+
+    result: dict[str, Any] = {
+        "dry_run": bool(msg.get("dry_run", False)),
+        "registry_source": fetched["registry_source"],
+        "warnings": fetched["warnings"],
+        "summary": built["summary"],
+    }
+    if not result["dry_run"]:
+        imported = await rt["virtual_manager"].async_import_profile(
+            built["profile"], replace=bool(msg.get("replace", False))
+        )
+        result["imported"] = imported
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/import_files",
+        vol.Required("files"): list,
+        vol.Optional("domains"): list,
+        vol.Optional("anonymize", default=False): bool,
+        vol.Optional("replace", default=False): bool,
+        vol.Optional("dry_run", default=False): bool,
+        vol.Optional("max_devices", default=250): vol.Coerce(int),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_import_files(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Import uploaded HA registry JSONs, states, profiles, and protocol snapshots."""
+    rt = _get_runtime(hass)
+    if not rt:
+        connection.send_error(msg["id"], "not_configured", "HA Simulator Lab is not configured")
+        return
+    try:
+        parsed = parse_uploaded_files(
+            msg["files"],
+            domains=msg.get("domains"),
+            anonymize=bool(msg.get("anonymize", False)),
+            max_devices=int(msg.get("max_devices", 250)),
+        )
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_input", str(err))
+        return
+
+    dry_run = bool(msg.get("dry_run", False))
+    result: dict[str, Any] = {
+        "dry_run": dry_run,
+        "detected_files": parsed["detected_files"],
+        "profile_summary": parsed["profile_summary"],
+        "snapshots_count": len(parsed["protocol_snapshots"]),
+    }
+
+    if not dry_run:
+        vmgr = rt["virtual_manager"]
+        if parsed["profile"] is not None:
+            result["imported"] = await vmgr.async_import_profile(
+                parsed["profile"], replace=bool(msg.get("replace", False))
+            )
+        saved_snaps: list[dict[str, Any]] = []
+        for snap in parsed["protocol_snapshots"]:
+            saved_snaps.append(await vmgr.async_save_snapshot(snap))
+        result["saved_snapshots"] = saved_snaps
+
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/remove_snapshot",
+        vol.Required("snapshot_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_remove_snapshot(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Remove a saved protocol snapshot."""
+    rt = _get_runtime(hass)
+    if not rt:
+        connection.send_error(msg["id"], "not_configured", "HA Simulator Lab is not configured")
+        return
+    try:
+        res = await rt["virtual_manager"].async_remove_snapshot(msg["snapshot_id"])
+        connection.send_result(msg["id"], res)
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_input", str(err))
+    except KeyError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
