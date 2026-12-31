@@ -14,6 +14,7 @@ All notable changes to **HA Simulator Lab** will be documented in this file.
 ### ⚡ Improved
 - Unique per-switch synthetic `bridge_mac` and `ifPhysAddress` values plus standard MIB completeness (`ipForwarding`, `ipAdEntAddr`, `lldpRemSysCapEnabled` `0x2000`/`0x2800`/`0x3000`).
 - Full `aiounifi` / Home Assistant UniFi payload completeness in `simulators/packs/unifi_pack.py` (`version`, `board_rev`, `considered_lost_at`, `sys_stats`, `system-stats`, `get_sysinfo()`, `get_sites()`, `get_wlanconf()`, and client traffic fields).
+- Moved the OCI Always Free + Tailscale deployment guide to the GitHub Wiki (`Cloud-OCI-Tailscale`) while keeping `tools/bootstrap_oci_vm.sh` in the repository.
 
 ### 🐛 Fixed
 - API clone and file import name retention: anonymization now defaults unchecked, preserves HA `friendly_name`, combines `device.name` + `original_name` for registry-only imports, and matches WebSocket reply `id` values.

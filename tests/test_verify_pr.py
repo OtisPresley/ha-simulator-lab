@@ -26,7 +26,7 @@ def test_low_risk_docs_and_profile_pr_eligible() -> None:
         title="docs: add smart apartment profile",
         body=_VALID_BODY,
         labels=set(),
-        changed_files=["docs/cloud-oci-tailscale.md", "profiles/smart_apartment_example.json"],
+        changed_files=["README.md", "profiles/smart_apartment_example.json"],
         repo_root=REPO_ROOT,
     )
     assert res["valid"] is True

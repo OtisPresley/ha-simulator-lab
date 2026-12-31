@@ -90,7 +90,7 @@
 
 - **HA OS Add-on (`ha_simulator_orchestrator/`)**: Add `https://github.com/OtisPresley/ha-simulator-lab` (`repository.yaml`) under **Settings → Add-ons → Add-on Store → Repositories** to run the orchestrator in `port_multiplex` mode beside HA OS.
 - **Docker Compose (`docker-compose.yml`)**: Run `docker compose up -d --build` for an isolated `172.29.0.0/24` lab network (`isolated_ipam` mode) with custom integrations mounted via `./mounts/custom_components/`.
-- **Cloud Example — OCI Always Free + Tailscale**: Follow **[docs/cloud-oci-tailscale.md](docs/cloud-oci-tailscale.md)** for a complete step-by-step guide to running a private remote sandbox on Oracle Cloud Infrastructure (Ampere ARM64) over Tailscale.
+- **Cloud Example — OCI Always Free + Tailscale**: Follow **[Cloud Setup (OCI Always Free + Tailscale)](https://github.com/OtisPresley/ha-simulator-lab/wiki/Cloud-OCI-Tailscale)** for a complete step-by-step guide to running a private remote sandbox on Oracle Cloud Infrastructure (Ampere ARM64) over Tailscale.
 
 ---
 
@@ -100,6 +100,7 @@ Comprehensive setup guides and references are maintained in the **[GitHub Wiki](
 
 - 🏠 **[Overview & Architecture](https://github.com/OtisPresley/ha-simulator-lab/wiki/Home)** – Capabilities, 13 native platforms, and deployment architecture.
 - 📦 **[Installation & Deployment](https://github.com/OtisPresley/ha-simulator-lab/wiki/Installation)** – HACS, manual install, HA OS add-on, Docker Compose, and OCI cloud setup.
+- ☁️ **[Cloud Setup (OCI + Tailscale)](https://github.com/OtisPresley/ha-simulator-lab/wiki/Cloud-OCI-Tailscale)** – \$0/month remote Ampere ARM64 sandbox secured privately behind Tailscale.
 - ⚙️ **[Integration Configuration](https://github.com/OtisPresley/ha-simulator-lab/wiki/Integration-Configuration)** – Config flow, options flow, SSID, sidebar toggle, and orchestrator URL.
 - 🎛️ **[Studio UI & Lovelace Card](https://github.com/OtisPresley/ha-simulator-lab/wiki/Lovelace-Card)** – Home Builder, Virtual Devices, Clone & Import, Protocol Packs, and Profiles tabs.
 - 🔁 **[Cloning & Importing](https://github.com/OtisPresley/ha-simulator-lab/wiki/Cloning-and-Importing)** – Live HA API Cloner, registry/snapshot importer, anonymization, and CLI exporter.
@@ -109,7 +110,6 @@ Comprehensive setup guides and references are maintained in the **[GitHub Wiki](
 - ❓ **[FAQ](https://github.com/OtisPresley/ha-simulator-lab/wiki/FAQ)** – Privacy guarantees, custom camera images, and standalone vs. orchestrator mode.
 
 Additional repository guides:
-- **[OCI Always Free + Tailscale Cloud Guide](docs/cloud-oci-tailscale.md)**
 - **[Portable Profile Examples](profiles/README.md)**
 
 ---
