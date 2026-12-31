@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
+import shutil
+import socket
+import subprocess
+import urllib.parse
 from typing import Any
 
 import voluptuous as vol
@@ -229,12 +234,45 @@ async def _async_sync_orchestrator_client_online(
         _LOGGER.debug("Could not sync client %s online=%s to orchestrator: %s", mac, online, err)
 
 
+def _ensure_lab_ping_routes(orchestrator_url: str) -> bool:
+    """Route simulated 10.250.0.0/16 LAN/VLAN subnets via the orchestrator for ICMP PING."""
+    if not orchestrator_url:
+        return False
+    ip_cmd = shutil.which("ip")
+    if not ip_cmd:
+        return False
+    try:
+        host = urllib.parse.urlparse(orchestrator_url).hostname
+        if not host:
+            return False
+        resolved = socket.gethostbyname(host)
+        ip_obj = ipaddress.IPv4Address(resolved)
+        if not ip_obj.is_private or ip_obj.is_loopback:
+            return False
+        res = subprocess.run(
+            [ip_cmd, "route", "replace", "10.250.0.0/16", "via", str(ip_obj)],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if res.returncode == 0:
+            return True
+        _LOGGER.debug("Could not add 10.250.0.0/16 route via %s: %s", ip_obj, res.stderr.strip())
+    except Exception as err:
+        _LOGGER.debug("Skipping lab ICMP route setup for %s: %s", orchestrator_url, err)
+    return False
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up HA Simulator Lab from a config entry."""
     cfg = {**entry.data, **entry.options}
     default_ssid = str(cfg.get(CONF_DEFAULT_SSID, DEFAULT_SSID) or DEFAULT_SSID)
     orchestrator_url = str(cfg.get(CONF_ORCHESTRATOR_URL, DEFAULT_ORCHESTRATOR_URL) or "")
     register_sidebar = bool(cfg.get(CONF_REGISTER_SIDEBAR, DEFAULT_REGISTER_SIDEBAR))
+
+    if orchestrator_url:
+        await hass.async_add_executor_job(_ensure_lab_ping_routes, orchestrator_url)
 
     virtual_manager = VirtualHomeManager(hass, entry, default_ssid=default_ssid)
     await virtual_manager.async_load()

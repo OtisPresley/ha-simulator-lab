@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 DOMAIN = "ha_simulator_lab"
-INTEGRATION_VERSION = "0.1.0-beta.1"
+INTEGRATION_VERSION = "0.1.0"
 PROFILE_SCHEMA_VERSION = 1
 
 CONF_DEFAULT_SSID = "default_ssid"

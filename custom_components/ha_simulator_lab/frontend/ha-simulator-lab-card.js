@@ -7,9 +7,9 @@
 
 const CARD_VERSION = (() => {
   try {
-    return new URL(import.meta.url).searchParams.get("v") || "0.1.0-beta.1";
+    return new URL(import.meta.url).searchParams.get("v") || "0.1.0";
   } catch {
-    return "0.1.0-beta.1";
+    return "0.1.0";
   }
 })();
 const DOMAIN = "ha_simulator_lab";

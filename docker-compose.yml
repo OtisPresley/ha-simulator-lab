@@ -26,6 +26,8 @@ services:
     image: ghcr.io/home-assistant/home-assistant:stable
     container_name: ha-simulator-lab
     hostname: homeassistant
+    cap_add:
+      - NET_ADMIN
     depends_on:
       sim-orchestrator:
         condition: service_started

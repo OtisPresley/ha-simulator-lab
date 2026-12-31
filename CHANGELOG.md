@@ -2,7 +2,7 @@
 
 All notable changes to **HA Simulator Lab** will be documented in this file.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-30
 
 ### ✨ Added
 - **Network Topology Builder** (`simulators/orchestrator.py`, `websocket_api.py`, `ha-simulator-lab-card.js`): persisted `topology_links.json`, 1-click `auto-wire` (switches ↔ gateway + wired UniFi APs), random non-WiFi wired device generator (`generate-wired`) & `clear-wired`, per-port wired/standalone-AP `attach`/`detach`, `bind-ap`, and bidirectional `link-switches`/`unlink-switches`.
@@ -22,6 +22,7 @@ All notable changes to **HA Simulator Lab** will be documented in this file.
 - Added HTTP-safe clipboard copy fallback (`document.execCommand("copy")`) for non-HTTPS origins in `ha-simulator-lab-card.js`.
 - Removed bogus seeded Port-1 `lab-gateway` LLDP neighbor and sample FDB/ARP entries from `snmp_pack.py`, and scoped the `pysnmp` AES-CFB `CryptographyDeprecationWarning` filter.
 - Updated `tools/check_privacy_leaks.py` to ignore gitignored `.env` and `.sim_lab_target.env` files.
+- Added `NET_ADMIN` to `docker-compose.yml` `homeassistant` service and automatic `10.250.0.0/16` → orchestrator route installation in `__init__.py` so simulated endpoints reply natively to ICMP PING from Home Assistant / SNMP Network Manager.
 
 ## [0.1.0-beta.1] - 2026-12-30
 

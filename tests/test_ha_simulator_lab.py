@@ -716,3 +716,27 @@ async def test_device_presence_sim_battery_sleep_and_mobile_away(tmp_path: Path)
                 "/api/snapshots/snmp",
                 {"oids": {"1.3.6.1.2.1.1.5.0": "SnapSwitch"}},
             )
+
+
+def test_ensure_lab_ping_routes() -> None:
+    from unittest.mock import MagicMock
+
+    from custom_components.ha_simulator_lab import _ensure_lab_ping_routes
+
+    with (
+        patch("custom_components.ha_simulator_lab.shutil.which", return_value="/sbin/ip"),
+        patch("custom_components.ha_simulator_lab.subprocess.run") as mock_run,
+    ):
+        mock_run.return_value = MagicMock(returncode=0, stderr="")
+        assert _ensure_lab_ping_routes("") is False
+        assert _ensure_lab_ping_routes("http://127.0.0.1:8099") is False
+        assert mock_run.call_count == 0
+
+        assert _ensure_lab_ping_routes("http://172.29.0.5:8099") is True
+        mock_run.assert_called_once_with(
+            ["/sbin/ip", "route", "replace", "10.250.0.0/16", "via", "172.29.0.5"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
