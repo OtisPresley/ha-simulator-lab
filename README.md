@@ -8,6 +8,10 @@
 
 **HA Simulator Lab** is a generic, vendor-agnostic virtual smart-home builder, live cloner, and pluggable protocol simulator for **Home Assistant**. Build complete virtual homes directly in the UI—zero YAML editing, zero restarts, zero bundled personal data, and full support for **13 native Home Assistant entity platforms**.
 
+> [!TIP]
+> **Building a Home Assistant Integration, Card, or Theme?**  
+> Pair **HA Simulator Lab** (live runtime & protocol simulation) with **[HACS Conformance](https://github.com/OtisPresley/hacs-conformance)** (`OtisPresley/hacs-conformance@v1`)—the companion static quality gate & GitHub Action covering all 6 HACS categories, security/isolation rules, transitive async/event-loop checks, 2024–2027 HA API deprecations, IQS, and frontend XSS hygiene.
+
 ---
 
 ## 📖 Table of Contents
@@ -21,6 +25,7 @@
 - [📘 Documentation](#-documentation)
 - [🎛️ Companion Lovelace Card](#️-companion-lovelace-card)
 - [🏷️ Services](#️-services)
+- [🛡️ Companion Tool: HACS Conformance](#️-companion-tool-hacs-conformance)
 - [🔧 Troubleshooting & Support](#-troubleshooting--support)
 - [💬 Community & Project Links](#-community--project-links)
 
@@ -38,7 +43,7 @@
 - 🔌 **Pluggable Protocol Orchestrator (`simulators/`)**: Pure-Python dual-mode engine (`isolated_ipam` for Docker Compose or `port_multiplex` for HA OS add-on / local dev) with 5 open-standard packs enabled by default (`mqtt`, `http_rest`, `mdns_ssdp`, `modbus`, `snmp`) and 2 opt-in vendor packs off by default (`unifi`, `av_matrix`), featuring visible 1-click copy credential chips, the **Network Topology Builder** (`Auto-Wire`, random non-WiFi wired device generator, bidirectional switch/gateway LLDP+FDB uplinks, AP port bindings), cross-simulator event-bus coupling (SNMP port/PoE down → UniFi AP/mesh cascade → FDB/ARP purge → ICMP detach), `PingResponderManager`, Smart IPAM preview, 4 background chaos engines (**Auto-Roam**, **Auto-Outage**, **Telemetry Drift**, **Port Error/Flap Stress**), and 7 1-click multi-simulator scenarios.
 - 📤 **Portable JSON Profiles**: Export, copy, download, share, and re-import entire virtual homes (merge or replace) with a single click.
 - 🧰 **CLI Export & Privacy Guardrails**: Includes stdlib-only `tools/export_ha_bundle.py`, CI scanner `tools/check_privacy_leaks.py`, and `tools/bootstrap_oci_vm.sh`.
-- 🔒 **HACS-Compliant Privacy & Security**: Admin-gated WebSocket API and services, SSRF-safe URL validation, zero raw user YAML writes, and strict HACS conformance enforcement.
+- 🔒 **HACS-Compliant Privacy & Security**: Admin-gated WebSocket API and services, SSRF-safe URL validation, zero raw user YAML writes, and strict **[HACS Conformance](https://github.com/OtisPresley/hacs-conformance)** enforcement.
 
 <p align="center">
   <img width="900" alt="HA Simulator Lab Home Builder" src="docs/images/studio-home-builder.png" />
@@ -106,6 +111,7 @@ Comprehensive setup guides and references are maintained in the **[GitHub Wiki](
 - 🔁 **[Cloning & Importing](https://github.com/OtisPresley/ha-simulator-lab/wiki/Cloning-and-Importing)** – Live HA API Cloner, registry/snapshot importer, anonymization, and CLI exporter.
 - 🔌 **[Protocol Packs & Orchestrator](https://github.com/OtisPresley/ha-simulator-lab/wiki/Protocol-Packs-and-Orchestrator)** – Dual-mode networking, open-standard packs, and opt-in vendor packs.
 - 🏷️ **[Services Reference](https://github.com/OtisPresley/ha-simulator-lab/wiki/Services)** – Complete parameter specs and YAML examples for all 6 services.
+- 🛡️ **[HACS Conformance](https://github.com/OtisPresley/ha-simulator-lab/wiki/HACS-Conformance)** – Pair runtime simulation with static HACS, security, async, IQS, deprecation, and XSS checks.
 - 🔧 **[Troubleshooting](https://github.com/OtisPresley/ha-simulator-lab/wiki/Troubleshooting)** – Card caching, orchestrator connectivity, camera frames, and dev logs.
 - ❓ **[FAQ](https://github.com/OtisPresley/ha-simulator-lab/wiki/FAQ)** – Privacy guarantees, custom camera images, and standalone vs. orchestrator mode.
 
@@ -185,6 +191,36 @@ See the **[Services Reference Wiki](https://github.com/OtisPresley/ha-simulator-
 
 ---
 
+## 🛡️ Companion Tool: HACS Conformance
+
+While **HA Simulator Lab** verifies how your integration or Lovelace card behaves at **runtime** against simulated devices and protocols, **[HACS Conformance](https://github.com/OtisPresley/hacs-conformance)** validates your repository **statically** before every commit, PR, and HACS submission:
+
+- 🎯 **All 6 HACS Categories**: Auto-detects `integration`, `plugin`, `theme`, `template`, `appdaemon`, and `python_script` repos with hybrid JS/TS routing.
+- 🕵️ **Transitive Async & Event-Loop Scanner**: Package-wide Python AST call-graph checks for blocking I/O, missing `@callback`, and unsafe background loops.
+- 🔒 **Security & Isolation Gate**: Auth bypasses, missing `@websocket_api.require_admin`, `/config/www` media writes, unsafe subprocess/eval/pickle calls, secret exposure, and core/foreign `.storage` access.
+- 📏 **IQS, 2024–2027 Deprecations & Frontend XSS**: Flags removed HA APIs, missing unload/reauth/migration hooks, unescaped `innerHTML`, inline `on*` handlers, and broken README assets.
+- 🧭 **Strict Cross-Repo Uniformity (`--profile strict`)**: Enforces translation parity, `ruff`/`pytest` CI hygiene, version sync, README/ToC/badge integrity, and companion Wiki consistency.
+
+### Quick GitHub Action Usage
+
+```yaml
+- uses: OtisPresley/hacs-conformance@v1
+  with:
+    category: auto
+    profile: hacs   # or 'strict' for repo/README/Wiki uniformity
+```
+
+### Quick CLI Usage
+
+```bash
+python3 -m hacs_conformance /path/to/repo --profile hacs
+python3 -m hacs_conformance /path/to/repo --profile strict --fail-on-warnings
+```
+
+Learn more in the **[HACS Conformance repository](https://github.com/OtisPresley/hacs-conformance)** and the **[HACS Conformance Wiki Guide](https://github.com/OtisPresley/ha-simulator-lab/wiki/HACS-Conformance)**.
+
+---
+
 ## 🔧 Troubleshooting & Support
 
 ### Common Issues Quick Guide
@@ -204,6 +240,7 @@ For full diagnostics, see the **[Troubleshooting Wiki](https://github.com/OtisPr
 - 🐞 **[GitHub Issues](https://github.com/OtisPresley/ha-simulator-lab/issues)**: Report bugs or request features.
 - 📦 **[Changelog](https://github.com/OtisPresley/ha-simulator-lab/blob/main/CHANGELOG.md)**: Full release notes and version history.
 - 📘 **[GitHub Wiki](https://github.com/OtisPresley/ha-simulator-lab/wiki)**: Complete documentation and guides.
+- 🛡️ **[HACS Conformance](https://github.com/OtisPresley/hacs-conformance)**: Companion static quality gate & GitHub Action for Home Assistant and HACS development.
 
 ---
 
