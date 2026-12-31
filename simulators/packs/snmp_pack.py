@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import hashlib
 import logging
 import re
 import time
 import uuid
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,13 @@ from typing import Any
 from simulators.base import BaseSimulatorPack, NetworkAllocator, SimulatedEndpoint
 
 _LOGGER = logging.getLogger(__name__)
+
+# Silence upstream pysnmp 7.x / cryptography 50.x AES-CFB deprecation noise
+warnings.filterwarnings(
+    "ignore",
+    message=r".*CFB.*",
+    module=r"pysnmp\.proto\.secmod\..*",
+)
 
 # Optional PySNMP v7 backend for full SNMPv1/v2c + SNMPv3 USM support
 try:
@@ -257,6 +266,20 @@ def _parse_snmprec_lines(text: str) -> dict[tuple[int, ...], tuple[str, Any]]:
     return records
 
 
+def _synthetic_bridge_mac(dev_id: str, is_gateway: bool) -> str:
+    """Return a deterministic unique locally-administered 12-hex MAC string."""
+    prefix = "0210ff" if is_gateway else "021000"
+    suffix = hashlib.md5(dev_id.encode("utf-8")).hexdigest()[:6]
+    return f"{prefix}{suffix}"
+
+
+def _format_mac_colon(mac_hex: str) -> str:
+    cleaned = re.sub(r"[^0-9a-fA-F]", "", str(mac_hex)).lower()
+    if len(cleaned) != 12:
+        return ""
+    return ":".join(cleaned[i : i + 2] for i in range(0, 12, 2))
+
+
 def _seed_device_mib(
     name: str,
     descr: str,
@@ -264,8 +287,15 @@ def _seed_device_mib(
     *,
     is_gateway: bool = False,
     poe_budget_w: int = 370,
+    bridge_mac_hex: str | None = None,
+    host_ip: str = "",
 ) -> dict[tuple[int, ...], tuple[str, Any]]:
     """Generate a rich synthetic switch or gateway MIB (zero personal data)."""
+    bridge_hex = (
+        re.sub(r"[^0-9a-fA-F]", "", bridge_mac_hex).lower().zfill(12)[:12]
+        if bridge_mac_hex
+        else ("020000009901" if is_gateway else "021000001000")
+    )
     oids: dict[tuple[int, ...], tuple[str, Any]] = {
         OID_SYS_DESCR: ("4", descr),
         OID_SYS_OBJECT_ID: ("6", "1.3.6.1.4.1.8072.3.2.10" if is_gateway else "1.3.6.1.4.1.674.10895.3056"),
@@ -274,16 +304,33 @@ def _seed_device_mib(
         OID_SYS_NAME: ("4", name),
         OID_SYS_LOCATION: ("4", "Lab Rack"),
         (1, 3, 6, 1, 2, 1, 2, 1, 0): ("2", port_count),
+        # IP-MIB ipForwarding: 1 = forwarding (router/gateway), 2 = notForwarding (L2 switch)
+        (1, 3, 6, 1, 2, 1, 4, 1, 0): ("2", 1 if is_gateway else 2),
+        # LLDP local system name
+        (1, 0, 8802, 1, 1, 2, 1, 3, 3, 0): ("4", name),
         # Chassis health (HOST-RESOURCES CPU + Dell-compatible temp & CPU string)
         OID_HR_PROC_1: ("2", 14 if is_gateway else 18),
         OID_DELL_TEMP_1: ("2", 42 if is_gateway else 38),
         OID_DELL_CPU: ("4", "    5 Secs ( 18.00%)   60 Secs ( 16.50%)  300 Secs ( 15.20%)"),
     }
 
+    # IP-MIB ipAdEntAddr for management IP (plus VLAN gateway IPs on routers)
+    ip_list: list[str] = []
+    if host_ip and host_ip not in ("0.0.0.0", "127.0.0.1"):
+        ip_list.append(host_ip)
+    if is_gateway:
+        ip_list.extend(["10.250.1.1", "10.250.2.1"])
+    for ip_str in ip_list:
+        parts = ip_str.split(".")
+        if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            octets = tuple(int(p) for p in parts)
+            oids[(1, 3, 6, 1, 2, 1, 4, 20, 1, 1, *octets)] = ("64", ip_str)
+
     total_poe_mw = 0
     for idx in range(1, port_count + 1):
         pname = f"eth{idx - 1}" if is_gateway else f"Gi1/0/{idx}"
-        mac_hex = f"0200000010{idx:02x}"
+        # Unique per-switch, per-port MAC derived from bridge_hex (zero cross-switch collisions)
+        mac_hex = f"{bridge_hex[:10]}{idx:02x}"
         in_oct = 15000000 * idx
         out_oct = 24000000 * idx
         oids[(1, 3, 6, 1, 2, 1, 2, 2, 1, 1, idx)] = ("2", idx)  # ifIndex
@@ -320,32 +367,12 @@ def _seed_device_mib(
             oids[(1, 3, 6, 1, 4, 1, 674, 10895, 5000, 2, 6132, 1, 1, 15, 1, 1, 1, 2, 1, idx)] = ("2", mw)
 
     if not is_gateway:
-        oids[(1, 3, 6, 1, 2, 1, 17, 1, 1, 0)] = ("4x", "020000001000")  # dot1dBaseBridgeAddress
+        oids[(1, 3, 6, 1, 2, 1, 17, 1, 1, 0)] = ("4x", bridge_hex)  # dot1dBaseBridgeAddress
         oids[OID_POE_MAIN_POWER] = ("66", poe_budget_w)
         oids[OID_POE_MAIN_STATUS] = ("2", 1)
         oids[OID_POE_MAIN_CONSUMED] = ("66", round(total_poe_mw / 1000))
-        # LLDP-MIB synthetic local/remote neighbor
-        oids[(1, 0, 8802, 1, 1, 2, 1, 3, 3, 0)] = ("4", name)
-        oids[(1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 3, 1)] = ("4", "Gi1/0/1")  # lldpLocPortId
-        oids[(1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 4, 1)] = ("4", "Lab Port 1")  # lldpLocPortDesc
-        oids[(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 5, 100, 1, 1)] = ("4x", "020000009901")  # lldpRemChassisId
-        oids[(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 9, 100, 1, 1)] = ("4", "lab-gateway")
-        oids[(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 7, 100, 1, 1)] = ("4", "eth0")
-        oids[(1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 8, 100, 1, 1)] = ("4", "Gateway Uplink")
-        # Synthetic Bridge FDB entry for a lab client
-        sample_mac = (2, 0, 0, 0, 2, 1)
-        oids[(1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 1, *sample_mac)] = ("4x", "020000000201")
-        oids[(1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 2, *sample_mac)] = ("2", 1)
-        oids[(1, 3, 6, 1, 2, 1, 17, 4, 3, 1, 3, *sample_mac)] = ("2", 3)
-        oids[(1, 3, 6, 1, 2, 1, 17, 7, 1, 2, 2, 1, 2, 10, *sample_mac)] = ("2", 1)
     else:
-        oids[(1, 3, 6, 1, 2, 1, 17, 1, 1, 0)] = ("4x", "020000009901")  # dot1dBaseBridgeAddress
-
-    # Synthetic IP-MIB ARP entry
-    arp_idx = (1, 10, 250, 1, 50)
-    oids[(1, 3, 6, 1, 2, 1, 4, 22, 1, 2, *arp_idx)] = ("4x", "020000000201")
-    oids[(1, 3, 6, 1, 2, 1, 4, 22, 1, 3, *arp_idx)] = ("64", "10.250.1.50")
-    oids[(1, 3, 6, 1, 2, 1, 4, 22, 1, 4, *arp_idx)] = ("2", 3)
+        oids[(1, 3, 6, 1, 2, 1, 17, 1, 1, 0)] = ("4x", bridge_hex)  # dot1dBaseBridgeAddress
     return oids
 
 
@@ -550,6 +577,87 @@ class SnmpMibStore:
                 down.update(self.get_port_macs(k[10]))
         return down
 
+    def get_arp_table(self) -> dict[str, str]:
+        """Return mapping of lowercase colon-separated MAC -> IPv4 address."""
+        arp: dict[str, str] = {}
+        for k, (_, val) in self.iter_prefix((1, 3, 6, 1, 2, 1, 4, 22, 1, 2)):
+            if len(k) == 15:
+                mac = _format_mac_colon(str(val))
+                ip_str = ".".join(str(o) for o in k[11:15])
+                if mac:
+                    arp[mac] = ip_str
+        return arp
+
+    def set_lldp_neighbor(
+        self,
+        local_port: int,
+        remote_sys_name: str,
+        remote_chassis_mac: str,
+        remote_port_id: str,
+        remote_port_desc: str = "",
+        *,
+        sys_cap_hex: str = "2000",
+    ) -> None:
+        """Upsert an LLDP-MIB remote neighbor entry on ``local_port``."""
+        pidx = int(local_port)
+        mac_hex = _normalize_mac_bytes(remote_chassis_mac).hex()
+        local_name = str(
+            self.store.get((1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1, pidx), ("4", f"Gi1/0/{pidx}"))[1]
+        )
+        local_desc = str(
+            self.store.get((1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 18, pidx), ("4", f"Lab Port {pidx}"))[1]
+        )
+        sys_name = str(self.store.get(OID_SYS_NAME, ("4", self.endpoint.name))[1])
+        cap_clean = re.sub(r"[^0-9a-fA-F]", "", str(sys_cap_hex or "2000")).lower().ljust(4, "0")[:4]
+        self.upsert((1, 0, 8802, 1, 1, 2, 1, 3, 3, 0), "4", sys_name)
+        self.upsert((1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 3, pidx), "4", local_name)
+        self.upsert((1, 0, 8802, 1, 1, 2, 1, 3, 7, 1, 4, pidx), "4", local_desc)
+        self.upsert((1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 5, 100, pidx, 1), "4x", mac_hex)
+        self.upsert((1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 7, 100, pidx, 1), "4", str(remote_port_id))
+        self.upsert(
+            (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 8, 100, pidx, 1),
+            "4",
+            str(remote_port_desc or remote_port_id),
+        )
+        self.upsert((1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 9, 100, pidx, 1), "4", str(remote_sys_name))
+        # lldpRemSysCapEnabled: 2000=bridge, 2800=bridge+router, 3000=bridge+WLAN AP (bit 0x10)
+        self.upsert((1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, 12, 100, pidx, 1), "4x", cap_clean)
+        self.sync_endpoint_state()
+
+    def remove_lldp_neighbor(self, local_port: int) -> None:
+        """Delete any LLDP-MIB remote neighbor entry on ``local_port``."""
+        pidx = int(local_port)
+        changed = False
+        for col in (5, 7, 8, 9, 12):
+            oid = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, col, 100, pidx, 1)
+            if oid in self.store:
+                self.delete(oid)
+                changed = True
+        if changed:
+            self.sync_endpoint_state()
+
+    def get_lldp_neighbors(self) -> dict[int, dict[str, str]]:
+        """Return LLDP-MIB remote neighbors keyed by local port index."""
+        neighbors: dict[int, dict[str, str]] = {}
+        col_map = {
+            5: "chassis_mac",
+            7: "port_id",
+            8: "port_desc",
+            9: "sys_name",
+            12: "sys_cap_hex",
+        }
+        for col, field in col_map.items():
+            pfx = (1, 0, 8802, 1, 1, 2, 1, 4, 1, 1, col)
+            for k, (tag, val) in self.iter_prefix(pfx):
+                if len(k) == 14:
+                    pidx = int(k[12])
+                    rec = neighbors.setdefault(pidx, {})
+                    if field == "chassis_mac" and tag == "4x":
+                        rec[field] = _format_mac_colon(str(val))
+                    else:
+                        rec[field] = str(val)
+        return neighbors
+
     def reset_to_initial(self) -> None:
         self.store = dict(self._initial_oids)
         self.keys = sorted(self.store.keys())
@@ -580,6 +688,7 @@ class SnmpMibStore:
         name_rows = self.iter_prefix((1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1))
         if not name_rows:
             name_rows = self.iter_prefix((1, 3, 6, 1, 2, 1, 2, 2, 1, 2))
+        lldp_neighbors = self.get_lldp_neighbors()
         ports: list[dict[str, Any]] = []
         for k, (_, pname) in name_rows:
             if_idx = k[-1]
@@ -603,6 +712,8 @@ class SnmpMibStore:
                     "out_errors": int(self.store.get((1, 3, 6, 1, 2, 1, 2, 2, 1, 20, if_idx), ("65", 0))[1]),
                     "in_discards": int(self.store.get((1, 3, 6, 1, 2, 1, 2, 2, 1, 13, if_idx), ("65", 0))[1]),
                     "out_discards": int(self.store.get((1, 3, 6, 1, 2, 1, 2, 2, 1, 19, if_idx), ("65", 0))[1]),
+                    "macs": self.get_port_macs(if_idx),
+                    "lldp_neighbor": lldp_neighbors.get(if_idx),
                 }
             )
             if len(ports) >= max_ports:
@@ -967,6 +1078,7 @@ class SnmpSimulatorPack(BaseSimulatorPack):
         v3_user = str(cfg.get("v3_user") or "simadmin")
         v3_auth_key = str(cfg.get("v3_auth_key") or "simauthpass123")
         v3_priv_key = str(cfg.get("v3_priv_key") or "simprivpass123")
+        bridge_mac_hex = _synthetic_bridge_mac(dev_id, bool(tmpl.get("is_gateway", False)))
 
         initial_oids = _seed_device_mib(
             dev_name,
@@ -974,6 +1086,8 @@ class SnmpSimulatorPack(BaseSimulatorPack):
             int(tmpl["ports"]),
             is_gateway=bool(tmpl.get("is_gateway", False)),
             poe_budget_w=int(tmpl.get("poe_budget_w", 0)),
+            bridge_mac_hex=bridge_mac_hex,
+            host_ip=alloc.host,
         )
         snmprec_path = cfg.get("snmprec_path")
         if snmprec_path and Path(str(snmprec_path)).is_file():
@@ -998,6 +1112,19 @@ class SnmpSimulatorPack(BaseSimulatorPack):
                 "community": community,
                 "v3_enabled": HAS_PYSNMP,
                 "v3_user": v3_user,
+                "v3_auth_protocol": "SHA",
+                "v3_auth_key": v3_auth_key,
+                "v3_priv_protocol": "AES",
+                "v3_priv_key": v3_priv_key,
+                "v3_security_level": "authPriv",
+                "v3_aliases": [
+                    "snmpv3user",
+                    f"{v3_user}_des",
+                    f"{v3_user}_md5",
+                    f"{v3_user}_auth",
+                    f"{v3_user}_noauth",
+                ],
+                "bridge_mac": _format_mac_colon(bridge_mac_hex),
             },
         )
         mib = SnmpMibStore(ep, initial_oids, on_port_change=self._on_port_change)
@@ -1083,6 +1210,18 @@ class SnmpSimulatorPack(BaseSimulatorPack):
         if isinstance(patch.get("arp_fdb_remove"), dict):
             a = patch["arp_fdb_remove"]
             mib.remove_arp_fdb(mac=a.get("mac"), ip=a.get("ip"))
+        if isinstance(patch.get("lldp_set"), dict):
+            nb = patch["lldp_set"]
+            mib.set_lldp_neighbor(
+                int(nb["local_port"]),
+                str(nb["remote_sys_name"]),
+                str(nb["remote_chassis_mac"]),
+                str(nb["remote_port_id"]),
+                str(nb.get("remote_port_desc") or ""),
+                sys_cap_hex=str(nb.get("sys_cap_hex") or "2000"),
+            )
+        if isinstance(patch.get("lldp_remove"), dict):
+            mib.remove_lldp_neighbor(int(patch["lldp_remove"]["local_port"]))
         if isinstance(patch.get("oids"), dict):
             for k, v in patch["oids"].items():
                 tag, pyval = _infer_tag_value(v)

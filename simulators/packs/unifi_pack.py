@@ -180,6 +180,8 @@ def _default_unifi_data() -> dict[str, Any]:
                 "name": "Lab AP Main",
                 "model": "U6PRO",
                 "type": "uap",
+                "version": "6.6.77.15402",
+                "board_rev": 12,
                 "ip": "10.250.1.10",
                 "state": 1,
                 "adopted": True,
@@ -196,6 +198,8 @@ def _default_unifi_data() -> dict[str, Any]:
                 "name": "Lab AP Upstairs",
                 "model": "U6LITE",
                 "type": "uap",
+                "version": "6.6.77.15402",
+                "board_rev": 12,
                 "ip": "10.250.1.11",
                 "state": 1,
                 "adopted": True,
@@ -212,6 +216,8 @@ def _default_unifi_data() -> dict[str, Any]:
                 "name": "Lab AP Garage",
                 "model": "U6MESH",
                 "type": "uap",
+                "version": "6.6.77.15402",
+                "board_rev": 12,
                 "ip": "10.250.1.12",
                 "state": 1,
                 "adopted": True,
@@ -330,6 +336,26 @@ class _UniFiControllerState:
                     changed = True
         return offline
 
+    def get_sysinfo(self) -> list[dict[str, Any]]:
+        uptime = int(time.time() - self.boot_time) + 86400
+        raw_list = self.data.get("sysinfo") or [{}]
+        out: list[dict[str, Any]] = []
+        for raw in raw_list:
+            info = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+            info.setdefault("anonymous_controller_id", "00000000-0000-0000-0000-000000000001")
+            info.setdefault("hostname", "sim-unifi-controller")
+            info.setdefault("name", "Lab UniFi Controller")
+            info.setdefault("version", "9.0.0-sim")
+            info.setdefault("previous_version", "8.6.9-sim")
+            info.setdefault("ubnt_device_type", "UDMPRO")
+            info.setdefault("ip_addrs", [self.endpoint.host])
+            info.setdefault("is_cloud_console", False)
+            info.setdefault("update_available", False)
+            info["uptime"] = int(info.get("uptime", uptime)) if info.get("uptime") is not None else uptime
+            info.setdefault("timezone", "UTC")
+            out.append(info)
+        return out
+
     def get_devices(self) -> list[dict[str, Any]]:
         now = int(time.time())
         uptime = int(time.time() - self.boot_time) + 86400
@@ -344,16 +370,74 @@ class _UniFiControllerState:
             dev = copy.deepcopy(raw)
             mac = str(dev.get("mac") or "").lower()
             is_online = mac not in offline
+            dev_id = str(dev.get("_id") or dev.get("device_id") or f"ap_{mac.replace(':', '')}")
+            version = str(dev.get("version") or "6.6.77.15402")
+            dev_uptime = uptime if is_online else 0
+            num_sta = sta_counts.get(mac, 0) if is_online else 0
+            dev["_id"] = dev_id
+            dev["device_id"] = str(dev.get("device_id") or dev_id)
+            dev["site_id"] = str(dev.get("site_id") or self.site_id)
+            dev["mac"] = mac
+            dev["name"] = str(dev.get("name") or f"Lab AP {mac[-2:]}")
+            dev["model"] = str(dev.get("model") or "U6PRO")
+            dev["type"] = str(dev.get("type") or "uap")
+            dev["version"] = version
+            dev["displayable_version"] = str(dev.get("displayable_version") or version)
+            dev["board_rev"] = int(dev.get("board_rev", 12))
             dev["state"] = 1 if is_online else 0
+            dev["adopted"] = bool(dev.get("adopted", True))
+            dev["disabled"] = bool(dev.get("disabled", False))
+            dev["upgradable"] = bool(dev.get("upgradable", False))
+            dev["upgrade_to_firmware"] = str(dev.get("upgrade_to_firmware") or "")
             dev["last_seen"] = now if is_online else now - 900
-            dev["uptime"] = uptime if is_online else 0
-            dev["num_sta"] = sta_counts.get(mac, 0) if is_online else 0
+            dev["considered_lost_at"] = (now + 300) if is_online else (now - 600)
+            dev["next_interval"] = int(dev.get("next_interval", 30))
+            dev["uptime"] = dev_uptime
+            dev["num_sta"] = num_sta
+            dev["user-num_sta"] = num_sta
+            if not isinstance(dev.get("sys_stats"), dict):
+                dev["sys_stats"] = {
+                    "loadavg_1": "0.14",
+                    "loadavg_5": "0.11",
+                    "loadavg_15": "0.09",
+                    "mem_buffer": 0,
+                    "mem_total": 536870912,
+                    "mem_used": 167772160,
+                }
+            if not isinstance(dev.get("system-stats"), dict):
+                dev["system-stats"] = {
+                    "cpu": "4.2" if is_online else "0.0",
+                    "mem": "31.2" if is_online else "0.0",
+                    "uptime": str(dev_uptime),
+                }
+            uplink = dev.get("uplink")
+            if not isinstance(uplink, dict):
+                uplink = {"type": "wire", "up": is_online}
+            else:
+                uplink["up"] = is_online
+            dev["uplink"] = uplink
             if mac in self.poe_overrides:
                 dev["port_overrides"] = [
                     {"port_idx": p, "poe_mode": m} for p, m in self.poe_overrides[mac].items()
                 ]
             out.append(dev)
         return out
+
+    def _enrich_client(self, client: dict[str, Any], now: int, uptime: int) -> None:
+        boot_ts = int(self.boot_time)
+        client["site_id"] = self.site_id
+        client.setdefault("first_seen", boot_ts)
+        client.setdefault("assoc_time", boot_ts)
+        client.setdefault("latest_assoc_time", boot_ts)
+        client.setdefault("oui", "Simulator Lab")
+        client.setdefault("rx_bytes-r", 1280.0)
+        client.setdefault("tx_bytes-r", 640.0)
+        if client.get("is_wired"):
+            client.setdefault("wired-rx_bytes", int(client.get("rx_bytes", 1000000)))
+            client.setdefault("wired-tx_bytes", int(client.get("tx_bytes", 2000000)))
+            client.setdefault("wired-rx_bytes-r", 1280.0)
+            client.setdefault("wired-tx_bytes-r", 640.0)
+            client.setdefault("wired_rate_mbps", 1000)
 
     def get_active_clients(self) -> list[dict[str, Any]]:
         now = int(time.time())
@@ -368,29 +452,31 @@ class _UniFiControllerState:
             if not raw.get("is_wired") and ap_mac in offline_aps:
                 continue
             sta = copy.deepcopy(raw)
-            sta["site_id"] = self.site_id
             sta["last_seen"] = now
             sta["_last_seen_by_uap"] = now
             sta["uptime"] = uptime
             sta["tx_bytes"] = int(sta.get("tx_bytes", 1000000)) + (now % 10000) * 128
             sta["rx_bytes"] = int(sta.get("rx_bytes", 2000000)) + (now % 10000) * 256
+            self._enrich_client(sta, now, uptime)
             out.append(sta)
         return out
 
     def get_all_users(self) -> list[dict[str, Any]]:
+        now = int(time.time())
+        uptime = int(time.time() - self.boot_time) + 3600
         offline_aps = self.get_effective_offline_aps()
         out: list[dict[str, Any]] = []
         for raw in self.data.get("clients", []):
             mac = str(raw.get("mac") or "").lower()
             ap_mac = str(raw.get("ap_mac") or "").lower()
             user = copy.deepcopy(raw)
-            user["site_id"] = self.site_id
             user["blocked"] = mac in self.blocked_macs
             user["online"] = (
                 mac not in self.offline_clients
                 and mac not in self.blocked_macs
                 and (bool(raw.get("is_wired")) or ap_mac not in offline_aps)
             )
+            self._enrich_client(user, now, uptime)
             out.append(user)
         return out
 
@@ -399,11 +485,53 @@ class _UniFiControllerState:
         for w in self.data.get("wlans", []):
             item = copy.deepcopy(w)
             item["enabled"] = item["_id"] not in self.disabled_wlans
+            item.setdefault("site_id", self.site_id)
+            item.setdefault("security", "wpapsk")
+            item.setdefault("wpa_mode", "wpa2")
+            item.setdefault("wpa_enc", "ccmp")
+            item.setdefault("is_guest", False)
+            item.setdefault("hide_ssid", False)
+            item.setdefault("bc_filter_enabled", False)
+            item.setdefault("bc_filter_list", [])
+            item.setdefault("dtim_mode", "default")
+            item.setdefault("dtim_na", 3)
+            item.setdefault("dtim_ng", 1)
+            item.setdefault("group_rekey", 3600)
+            item.setdefault("mac_filter_enabled", False)
+            item.setdefault("mac_filter_list", [])
+            item.setdefault("mac_filter_policy", "allow")
+            item.setdefault("minrate_na_advertising_rates", False)
+            item.setdefault("minrate_na_beacon_rate_kbps", 6000)
+            item.setdefault("minrate_na_data_rate_kbps", 6000)
+            item.setdefault("minrate_na_enabled", False)
+            item.setdefault("minrate_na_mgmt_rate_kbps", 6000)
+            item.setdefault("minrate_ng_advertising_rates", False)
+            item.setdefault("minrate_ng_beacon_rate_kbps", 1000)
+            item.setdefault("minrate_ng_cck_rates_enabled", True)
+            item.setdefault("minrate_ng_data_rate_kbps", 1000)
+            item.setdefault("minrate_ng_enabled", False)
+            item.setdefault("minrate_ng_mgmt_rate_kbps", 1000)
+            item.setdefault("no2ghz_oui", False)
+            item.setdefault("schedule", [])
+            item.setdefault("usergroup_id", "000000000000000000000002")
+            item.setdefault("wep_idx", 1)
+            item.setdefault("wlangroup_id", "000000000000000000000003")
+            item.setdefault("x_iapp_key", "00000000000000000000000000000000")
+            item.setdefault("x_passphrase", "simwifi-passphrase")
             out.append(item)
         return out
 
     def get_sites(self) -> list[dict[str, Any]]:
-        return [{"_id": self.site_id, "name": "default", "desc": "Default", "role": "admin"}]
+        return [
+            {
+                "_id": self.site_id,
+                "name": "default",
+                "desc": "Default",
+                "role": "admin",
+                "attr_hidden_id": "default",
+                "attr_no_delete": True,
+            }
+        ]
 
     def get_health(self) -> list[dict[str, Any]]:
         offline = self.get_effective_offline_aps()
@@ -433,6 +561,10 @@ class _UniFiControllerState:
         active_clients = self.get_active_clients()
         self.endpoint.state.update(
             {
+                "site": "default",
+                "username": "admin",
+                "password": "simpass (any accepted)",
+                "verify_ssl": False,
                 "ap_count": len(self.data.get("devices", [])),
                 "ap_online_count": len(self.data.get("devices", [])) - len(offline_aps),
                 "client_count": len(self.data.get("clients", [])),
@@ -501,13 +633,21 @@ class _UniFiControllerState:
                     self.offline_clients.discard(mac)
                 else:
                     self.offline_clients.add(mac)
-            if "is_wired" in payload or "sw_port" in payload or "ap_mac" in payload or "vlan" in payload:
+            if (
+                "is_wired" in payload
+                or "sw_port" in payload
+                or "sw_id" in payload
+                or "ap_mac" in payload
+                or "vlan" in payload
+            ):
                 for sta in self.data.get("clients", []):
                     if str(sta.get("mac") or "").lower() == mac:
                         if "is_wired" in payload:
                             sta["is_wired"] = bool(payload["is_wired"])
                         if "sw_port" in payload:
                             sta["sw_port"] = int(payload["sw_port"])
+                        if "sw_id" in payload and payload["sw_id"]:
+                            sta["sw_id"] = str(payload["sw_id"])
                         if "ap_mac" in payload:
                             sta["ap_mac"] = str(payload["ap_mac"]).lower()
                         if "vlan" in payload:
@@ -562,6 +702,8 @@ class _UniFiControllerState:
             }
             if payload.get("sw_port") is not None:
                 rec["sw_port"] = int(payload["sw_port"])
+            if payload.get("sw_id"):
+                rec["sw_id"] = str(payload["sw_id"])
             self.data["clients"] = [c for c in self.data["clients"] if c["mac"].lower() != mac]
             self.data["clients"].append(rec)
             self.sync_state()
@@ -585,6 +727,8 @@ class _UniFiControllerState:
                 "name": str(payload.get("name") or f"Lab AP {mac[-2:]}"),
                 "model": str(payload.get("model") or "U6PRO"),
                 "type": "uap",
+                "version": "6.6.77.15402",
+                "board_rev": 12,
                 "ip": str(payload.get("ip") or f"10.250.1.{20 + len(self.data['devices'])}"),
                 "state": 1,
                 "adopted": True,
@@ -751,7 +895,7 @@ class _UniFiServer:
             parts = norm[len("/api/s/") :].split("/", 1)
             sub = ("/" + parts[1] if len(parts) > 1 else "/").rstrip("/")
             if sub == "/stat/sysinfo":
-                data: Any = self.state.data["sysinfo"]
+                data: Any = self.state.get_sysinfo()
             elif sub == "/stat/device":
                 data = self.state.get_devices()
             elif sub == "/stat/sta":

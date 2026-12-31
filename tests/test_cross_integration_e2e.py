@@ -497,6 +497,21 @@ async def test_e2e_snmp_network_manager_topology_and_cascade(tmp_path: Path) -> 
             await sw_client.async_initialize()
             await gw_client.async_initialize()
 
+            # Auto-wire switch <-> gateway LLDP + generate non-WiFi wired devices
+            st, _ = await asyncio.to_thread(
+                _http_exchange, "127.0.0.1", orch.port, "POST", "/api/topology/auto-wire", {}
+            )
+            assert st == 200
+            st, gen_wired = await asyncio.to_thread(
+                _http_exchange,
+                "127.0.0.1",
+                orch.port,
+                "POST",
+                "/api/topology/generate-wired",
+                {"count": 3, "switch_id": sw_ep["device_id"]},
+            )
+            assert st == 200 and gen_wired["count"] == 3
+
             engine = TopologyEngine(hass)
             sw_raw = await engine._async_fetch_switch_raw_data("Lab Switch", sw_client)
             gw_raw = await engine._async_fetch_switch_raw_data("Lab Gateway", gw_client)
@@ -507,6 +522,12 @@ async def test_e2e_snmp_network_manager_topology_and_cascade(tmp_path: Path) -> 
             assert sw_raw.get("lldp_names")
             assert sw_raw.get("q_fdb") or sw_raw.get("fdb")
             assert gw_raw.get("arp_mac")
+            assert int(gw_raw.get("ip_forwarding") or 0) == 1
+            assert int(sw_raw.get("ip_forwarding") or 0) == 2
+            assert gw_raw.get("ip_addrs")
+            arp_oids_all = [str(o) for o, _ in (gw_raw.get("arp_mac") or [])]
+            for wd in gen_wired["created"]:
+                assert any(o.endswith(f".{wd['ip']}") for o in arp_oids_all)
 
             # Live UniFi HTTPS controller API check
             u_https_port = u_ep["state"]["https_port"]

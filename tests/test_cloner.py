@@ -28,6 +28,9 @@ class _FakeFloorRegistry:
         self.floors[fid] = obj
         return obj
 
+    def async_delete(self, floor_id: str) -> None:
+        self.floors.pop(floor_id, None)
+
 
 class _FakeAreaRegistry:
     def __init__(self) -> None:
@@ -46,6 +49,9 @@ class _FakeAreaRegistry:
         obj = self.areas[area_id]
         obj.floor_id = floor_id
         return obj
+
+    def async_delete(self, area_id: str) -> None:
+        self.areas.pop(area_id, None)
 
 
 class _FakeResp:
@@ -122,11 +128,13 @@ def _make_runtime(tmp_path: Path):
     floors = _FakeFloorRegistry()
     areas = _FakeAreaRegistry()
     ent_reg = MagicMock()
+    ent_reg.entities = {}
     ent_reg.async_get_entity_id = MagicMock(side_effect=lambda p, d, u: f"{p}.{u}")
     ent_reg.async_get = MagicMock(
         return_value=SimpleNamespace(platform="ha_simulator_lab", config_entry_id="entry_test")
     )
     dev_reg = MagicMock()
+    dev_reg.devices = {}
     dev_reg.async_get_device_by_identifier = MagicMock(
         return_value=SimpleNamespace(id="dev_1", config_entry_id="entry_test")
     )
@@ -487,3 +495,124 @@ async def test_file_importer_registries_profiles_snapshots_and_ws(tmp_path: Path
         assert clone_res["summary"]["devices"] == 2
         assert "imported" not in clone_res
         assert len(mgr.list_devices()) == 3
+
+
+def test_cloner_retains_names_when_anonymize_false() -> None:
+    from custom_components.ha_simulator_lab.cloner import build_profile_from_ha_data
+
+    states = [
+        {
+            "entity_id": "light.kitchen_island",
+            "state": "on",
+            "attributes": {"friendly_name": "Kitchen Island Pendant", "brightness": 220},
+        },
+        {
+            "entity_id": "sensor.office_temp",
+            "state": "70.2",
+            "attributes": {"friendly_name": "Office Thermostat Temp", "device_class": "temperature"},
+        },
+    ]
+    floors = [{"floor_id": "fl_main", "name": "Main Floor", "level": 1}]
+    areas = [
+        {"area_id": "ar_kitch", "name": "Kitchen", "floor_id": "fl_main"},
+        {"area_id": "ar_office", "name": "Home Office", "floor_id": "fl_main"},
+    ]
+    devices = [
+        {"id": "dev_k", "area_id": "ar_kitch", "name": "Island Light"},
+        {"id": "dev_o", "area_id": "ar_office", "name_by_user": "Office Sensor", "name": "TempUnit"},
+    ]
+    entities = [
+        {"entity_id": "light.kitchen_island", "device_id": "dev_k", "original_name": "Light"},
+        {
+            "entity_id": "sensor.office_temp",
+            "device_id": "dev_o",
+            "original_name": "Temperature",
+            "original_device_class": "temperature",
+        },
+    ]
+
+    # When states are present with friendly_name, preserve exact friendly_name over bare original_name.
+    built_live = build_profile_from_ha_data(
+        states=states,
+        floors=floors,
+        areas=areas,
+        devices=devices,
+        entities=entities,
+        anonymize=False,
+    )
+    prof_live = built_live["profile"]
+    assert prof_live["floors"][0]["name"] == "Main Floor"
+    assert [a["name"] for a in prof_live["areas"]] == ["Kitchen", "Home Office"]
+    assert [d["name"] for d in prof_live["devices"]] == [
+        "Kitchen Island Pendant",
+        "Office Thermostat Temp",
+    ]
+    assert [d["area"] for d in prof_live["devices"]] == ["Kitchen", "Home Office"]
+
+    # When states are absent (registry-only upload), combine device display name + entity original_name.
+    built_reg = build_profile_from_ha_data(
+        states=[],
+        floors=floors,
+        areas=areas,
+        devices=devices,
+        entities=entities,
+        anonymize=False,
+    )
+    assert [d["name"] for d in built_reg["profile"]["devices"]] == [
+        "Island Light",
+        "Office Sensor Temperature",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_import_replace_prunes_unused_rooms_and_floors(tmp_path: Path) -> None:
+    hass, mgr, floors, areas, ent_reg, dev_reg = _make_runtime(tmp_path)
+    # Seed old anonymized rooms/floors plus one room assigned to another integration's device
+    f_old = floors.async_create("Floor 1", level=1)
+    floors.async_create("Floor 2", level=2)
+    areas.async_create("Room 1", floor_id=f_old.floor_id)
+    a_used = areas.async_create("Room 17", floor_id=f_old.floor_id)
+    dev_reg.devices = {"ext_sw": SimpleNamespace(id="ext_sw", area_id=a_used.id)}
+
+    profile = {
+        "schema_version": 1,
+        "name": "Real Home",
+        "floors": [{"name": "Main Floor", "level": 1}],
+        "areas": [{"name": "Kitchen", "floor": "Main Floor"}],
+        "devices": [
+            {"template_id": "light", "name": "Kitchen Pendant", "area": "Kitchen", "state": {"is_on": True}}
+        ],
+    }
+
+    with (
+        patch("custom_components.ha_simulator_lab.virtual_devices.fr.async_get", return_value=floors),
+        patch("custom_components.ha_simulator_lab.virtual_devices.ar.async_get", return_value=areas),
+        patch("custom_components.ha_simulator_lab.virtual_devices.er.async_get", return_value=ent_reg),
+        patch("custom_components.ha_simulator_lab.virtual_devices.dr.async_get", return_value=dev_reg),
+    ):
+        await mgr.async_load()
+        res = await mgr.async_import_profile(profile, replace=True)
+        assert res["areas_removed"] == 1
+        assert res["floors_removed"] == 1
+        area_names = {a.name for a in areas.async_list_areas()}
+        floor_names = {f.name for f in floors.async_list_floors()}
+        assert "Room 1" not in area_names
+        assert "Room 17" in area_names  # protected because another integration's device uses it
+        assert "Kitchen" in area_names
+        assert "Floor 2" not in floor_names
+        assert "Floor 1" in floor_names  # kept because Room 17 is still on it
+        assert "Main Floor" in floor_names
+
+        # Simulate HA Device Registry tracking the imported Kitchen Pendant device
+        dev_reg.devices["kitchen_pendant"] = SimpleNamespace(
+            id="kitchen_pendant", area_id=areas.areas["kitchen"].id
+        )
+        # Manual remove_room works cleanly
+        del_res = await mgr.async_remove_room(a_used.id)
+        assert del_res["deleted"] == a_used.id
+        # Now Floor 1 is orphaned and pruned cleanly, while Kitchen & Main Floor stay
+        pruned = await mgr.async_prune_empty_rooms_and_floors()
+        assert pruned["areas_removed"] == 0
+        assert pruned["floors_removed"] == 1
+        assert "Floor 1" not in {f.name for f in floors.async_list_floors()}
+        assert "Main Floor" in {f.name for f in floors.async_list_floors()}

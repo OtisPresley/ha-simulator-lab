@@ -29,6 +29,39 @@ function num(val, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+async function copyTextToClipboard(text) {
+  if (
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === "function" &&
+    window.isSecureContext
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to legacy textarea copy.
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-9999px";
+  ta.style.left = "-9999px";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  try {
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    if (!document.execCommand("copy")) {
+      throw new Error("Copy to clipboard failed");
+    }
+  } finally {
+    document.body.removeChild(ta);
+  }
+}
+
 class HaSimulatorLabStudio extends HTMLElement {
   constructor() {
     super();
@@ -64,14 +97,15 @@ class HaSimulatorLabStudio extends HTMLElement {
     this._genSeed = "";
     this._cloneUrl = "";
     this._cloneToken = "";
-    this._cloneAnonymize = true;
+    this._cloneAnonymize = false;
     this._cloneReplace = false;
+    this._cloneMaxDevices = 250;
     this._cloneDomains = new Set();
     this._cloneDomainsInit = false;
     this._cloneResult = null;
     this._cloneBusy = false;
     this._uploadFiles = [];
-    this._uploadAnonymize = true;
+    this._uploadAnonymize = false;
     this._uploadReplace = false;
     this._uploadResult = null;
     this._uploadBusy = false;
@@ -203,6 +237,23 @@ class HaSimulatorLabStudio extends HTMLElement {
         await this._ws("create_room", { name, floor_id: floorEl?.value || null });
         if (nameEl) nameEl.value = "";
         this._showToast(`Added room "${name}"`, "success");
+        await this._loadState(true);
+        return;
+      }
+      if (action === "delete-room") {
+        const areaId = btn.getAttribute("data-area-id") || "";
+        if (!areaId) return;
+        await this._ws("remove_room", { area_id: areaId });
+        this._showToast("Removed room", "info");
+        await this._loadState(true);
+        return;
+      }
+      if (action === "prune-empty-rooms") {
+        const res = await this._ws("prune_empty_rooms");
+        this._showToast(
+          `Pruned ${num(res.areas_removed)} empty room(s), ${num(res.floors_removed)} empty floor(s)`,
+          "success"
+        );
         await this._loadState(true);
         return;
       }
@@ -367,7 +418,7 @@ class HaSimulatorLabStudio extends HTMLElement {
       }
       if (action === "copy-export") {
         if (!this._exportText) return;
-        await navigator.clipboard.writeText(this._exportText);
+        await copyTextToClipboard(this._exportText);
         this._showToast("Profile JSON copied to clipboard", "success");
         return;
       }
@@ -394,8 +445,9 @@ class HaSimulatorLabStudio extends HTMLElement {
         const profile = JSON.parse(raw);
         const res = await this._ws("import_profile", { profile, replace });
         this._importText = "";
+        const rmNote = num(res.areas_removed) > 0 ? `, -${num(res.areas_removed)} old rooms` : "";
         this._showToast(
-          `Imported ${num(res.devices_created)} devices (+${num(res.areas_created)} rooms)`,
+          `Imported ${num(res.devices_created)} devices (+${num(res.areas_created)} rooms${rmNote})`,
           "success"
         );
         await this._loadState(true);
@@ -409,6 +461,14 @@ class HaSimulatorLabStudio extends HTMLElement {
       if (action === "clone-domains-none") {
         this._cloneDomains = new Set();
         this._render();
+        return;
+      }
+      if (action === "copy-text") {
+        const text = btn.getAttribute("data-copy") || "";
+        const label = btn.getAttribute("data-label") || "value";
+        if (!text) return;
+        await copyTextToClipboard(text);
+        this._showToast(`Copied ${label}`, "success");
         return;
       }
       if (action === "run-clone") {
@@ -429,12 +489,14 @@ class HaSimulatorLabStudio extends HTMLElement {
             anonymize: this._cloneAnonymize,
             replace: this._cloneReplace,
             dry_run: dryRun,
+            max_devices: Math.max(10, Math.min(500, Math.floor(num(this._cloneMaxDevices, 250)))),
           });
           this._cloneResult = res;
           if (!dryRun) {
             this._cloneToken = "";
+            const rmNote = num(res.imported?.areas_removed) > 0 ? `, -${num(res.imported.areas_removed)} old rooms` : "";
             this._showToast(
-              `Cloned ${num(res.imported?.devices_created)} devices (${res.registry_source})`,
+              `Cloned ${num(res.imported?.devices_created)} devices (${res.registry_source}${rmNote})`,
               "success"
             );
             await this._loadState(true);
@@ -493,8 +555,9 @@ class HaSimulatorLabStudio extends HTMLElement {
           } else {
             const devCreated = num(res.imported?.devices_created);
             const snapCount = num(res.saved_snapshots?.length);
+            const rmNote = num(res.imported?.areas_removed) > 0 ? `, -${num(res.imported.areas_removed)} old rooms` : "";
             this._showToast(
-              `Imported ${devCreated} devices, ${snapCount} protocol snapshots`,
+              `Imported ${devCreated} devices, ${snapCount} protocol snapshots${rmNote}`,
               "success"
             );
             await this._loadState(true);
@@ -784,6 +847,193 @@ class HaSimulatorLabStudio extends HTMLElement {
         await this._loadOrchestrator();
         return;
       }
+      if (action === "topo-attach") {
+        const nameEl = this.shadowRoot.querySelector(`input[data-attach-name="${CSS.escape(devId)}"]`);
+        const kindEl = this.shadowRoot.querySelector(`select[data-attach-kind="${CSS.escape(devId)}"]`);
+        const portEl = this.shadowRoot.querySelector(`select[data-attach-port="${CSS.escape(devId)}"]`);
+        const vlanEl = this.shadowRoot.querySelector(`select[data-attach-vlan="${CSS.escape(devId)}"]`);
+        const ipEl = this.shadowRoot.querySelector(`input[data-attach-ip="${CSS.escape(devId)}"]`);
+        const macEl = this.shadowRoot.querySelector(`input[data-attach-mac="${CSS.escape(devId)}"]`);
+        const kind = kindEl?.value === "ap" ? "ap" : "wired";
+        const name = (nameEl?.value || "").trim() || (kind === "ap" ? `Lab AP P${num(portEl?.value, 1)}` : `Lab Device P${num(portEl?.value, 1)}`);
+        const payload = {
+          switch_id: devId,
+          if_index: Math.max(1, num(portEl?.value, 1)),
+          vlan: num(vlanEl?.value, 10),
+          kind,
+          name,
+          add_to_unifi: false,
+        };
+        if (ipEl?.value?.trim()) payload.ip = ipEl.value.trim();
+        if (macEl?.value?.trim()) payload.mac = macEl.value.trim();
+        const res = await this._ws("orchestrator_action", {
+          action: "topology_attach",
+          payload,
+        });
+        const att = res?.attachment || {};
+        this._showToast(`Connected ${kind === "ap" ? "AP" : "wired device"} ${att.name || name} (${att.ip || ""}) to port ${num(payload.if_index)}`, "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "topo-auto-wire") {
+        const res = await this._ws("orchestrator_action", { action: "topology_auto_wire" });
+        this._showToast(
+          `Auto-wired ${num(res?.links?.length)} switch/gateway LLDP link(s) and AP bindings`,
+          "success"
+        );
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "topo-builder-link") {
+        const devAEl = this.shadowRoot.querySelector('select[data-role="tb-dev-a"]');
+        const portAEl = this.shadowRoot.querySelector('input[data-role="tb-port-a"]');
+        const devBEl = this.shadowRoot.querySelector('select[data-role="tb-dev-b"]');
+        const portBEl = this.shadowRoot.querySelector('input[data-role="tb-port-b"]');
+        const devA = devAEl?.value || "";
+        const devB = devBEl?.value || "";
+        if (!devA || !devB || devA === devB) {
+          this._showToast("Select two distinct SNMP devices to link", "warn");
+          return;
+        }
+        await this._ws("orchestrator_action", {
+          action: "topology_link_switches",
+          payload: {
+            device_a: devA,
+            port_a: Math.max(1, num(portAEl?.value, 1)),
+            device_b: devB,
+            port_b: Math.max(1, num(portBEl?.value, 1)),
+          },
+        });
+        this._showToast("Created bidirectional LLDP + FDB uplink", "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "topo-generate-wired") {
+        const cntEl = this.shadowRoot.querySelector('input[data-role="tb-gen-count"]');
+        const swEl = this.shadowRoot.querySelector('select[data-role="tb-gen-switch"]');
+        const vlanEl = this.shadowRoot.querySelector('select[data-role="tb-gen-vlan"]');
+        const res = await this._ws("orchestrator_action", {
+          action: "topology_generate_wired",
+          payload: {
+            count: Math.max(1, Math.min(24, Math.floor(num(cntEl?.value, 6)))),
+            switch_id: swEl?.value || "all",
+            vlan_mode: vlanEl?.value || "mixed",
+            add_to_unifi: false,
+          },
+        });
+        this._showToast(`Added ${num(res?.count)} random non-WiFi wired device(s) to FDB/ARP`, "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "topo-clear-wired") {
+        const swEl = this.shadowRoot.querySelector('select[data-role="tb-gen-switch"]');
+        const res = await this._ws("orchestrator_action", {
+          action: "topology_clear_wired",
+          payload: { switch_id: swEl?.value || "all" },
+        });
+        this._showToast(`Removed ${num(res?.removed)} wired/AP attachment(s)`, "info");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "topo-detach") {
+        const mac = btn.getAttribute("data-mac") || "";
+        if (!mac) return;
+        await this._ws("orchestrator_action", {
+          action: "topology_detach",
+          payload: { mac },
+        });
+        this._showToast(`Disconnected ${mac}`, "info");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "topo-link") {
+        const locEl = this.shadowRoot.querySelector(`select[data-link-local-port="${CSS.escape(devId)}"]`);
+        const peerEl = this.shadowRoot.querySelector(`select[data-link-peer="${CSS.escape(devId)}"]`);
+        const pportEl = this.shadowRoot.querySelector(`input[data-link-peer-port="${CSS.escape(devId)}"]`);
+        const peerId = peerEl?.value || "";
+        if (!peerId) {
+          this._showToast("Select a peer SNMP device to link", "warn");
+          return;
+        }
+        await this._ws("orchestrator_action", {
+          action: "topology_link_switches",
+          payload: {
+            device_a: devId,
+            port_a: Math.max(1, num(locEl?.value, 1)),
+            device_b: peerId,
+            port_b: Math.max(1, num(pportEl?.value, 1)),
+          },
+        });
+        this._showToast("Linked SNMP devices via LLDP", "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "topo-unlink") {
+        const linkId = btn.getAttribute("data-link-id") || "";
+        if (!linkId) return;
+        await this._ws("orchestrator_action", {
+          action: "topology_unlink_switches",
+          payload: { id: linkId },
+        });
+        this._showToast("Removed LLDP link", "info");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "unifi-add-client") {
+        const nameEl = this.shadowRoot.querySelector(`input[data-ucli-name="${CSS.escape(devId)}"]`);
+        const modeEl = this.shadowRoot.querySelector(`select[data-ucli-mode="${CSS.escape(devId)}"]`);
+        const vlanEl = this.shadowRoot.querySelector(`select[data-ucli-vlan="${CSS.escape(devId)}"]`);
+        const targetEl = this.shadowRoot.querySelector(`select[data-ucli-target="${CSS.escape(devId)}"]`);
+        const portEl = this.shadowRoot.querySelector(`input[data-ucli-port="${CSS.escape(devId)}"]`);
+        const isWired = modeEl?.value === "wired";
+        const vlan = num(vlanEl?.value, 10);
+        const name = (nameEl?.value || "").trim() || (isWired ? "Lab Wired Client" : "Lab Wi-Fi Client");
+        if (isWired && targetEl?.value) {
+          await this._ws("orchestrator_action", {
+            action: "topology_attach",
+            payload: {
+              switch_id: targetEl.value,
+              if_index: Math.max(1, num(portEl?.value, 1)),
+              vlan,
+              name,
+              add_to_unifi: true,
+            },
+          });
+        } else {
+          const preview = await this._ws("orchestrator_action", {
+            action: "ipam_preview",
+            payload: { pack_id: "unifi_client", vlan, is_guest: vlan === 20 },
+          });
+          await this._ws("orchestrator_action", {
+            action: "update_device",
+            device_id: devId,
+            payload: {
+              add_client: {
+                name,
+                mac: preview.suggested_mac,
+                ip: preview.suggested_host,
+                is_wired: false,
+                ap_mac: targetEl?.value || undefined,
+                vlan,
+              },
+            },
+          });
+        }
+        this._showToast(`Added ${isWired ? "wired" : "wireless"} client "${name}"`, "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "unifi-remove-client") {
+        const mac = btn.getAttribute("data-mac") || "";
+        if (!mac) return;
+        await this._ws("orchestrator_action", {
+          action: "topology_detach",
+          payload: { mac },
+        });
+        this._showToast(`Removed client ${mac}`, "info");
+        await this._loadOrchestrator();
+        return;
+      }
       if (action === "orch-delete-device") {
         const orchDevId = btn.getAttribute("data-device-id") || "";
         await this._ws("orchestrator_action", { action: "remove_device", device_id: orchDevId });
@@ -961,6 +1211,48 @@ class HaSimulatorLabStudio extends HTMLElement {
         });
         this._showToast(`Roamed client ${mac} -> ${apMac}`, "info");
         await this._loadOrchestrator();
+        return;
+      }
+      if (action === "topo-bind-ap") {
+        const apMac = el.getAttribute("data-mac") || "";
+        const swSel = this.shadowRoot.querySelector(`select[data-ap-sw="${CSS.escape(apMac)}"]`);
+        const portInp = this.shadowRoot.querySelector(`input[data-ap-port="${CSS.escape(apMac)}"]`);
+        const switchId = swSel?.value || "";
+        const ifIndex = Math.max(1, Math.floor(num(portInp?.value, 1)));
+        if (!switchId || !apMac) return;
+        await this._ws("orchestrator_action", {
+          action: "topology_bind_ap",
+          payload: { ap_mac: apMac, switch_id: switchId, if_index: ifIndex },
+        });
+        this._showToast(`Bound AP ${apMac} → port ${ifIndex}`, "success");
+        await this._loadOrchestrator();
+        return;
+      }
+      if (action === "ucli-mode-change") {
+        const mode = el.value;
+        const targetSel = this.shadowRoot.querySelector(`select[data-ucli-target="${CSS.escape(devId)}"]`);
+        const portInp = this.shadowRoot.querySelector(`input[data-ucli-port="${CSS.escape(devId)}"]`);
+        if (targetSel) {
+          const snmpSwitches = (this._orch?.devices || []).filter(
+            (x) => x.pack_id === "snmp" && x.template_id !== "network_gateway"
+          );
+          const unifiDev = (this._orch?.devices || []).find((x) => x.device_id === devId);
+          const aps = unifiDev?.state?.devices || [];
+          if (mode === "wired") {
+            targetSel.innerHTML = snmpSwitches
+              .map((sw) => `<option value="${escapeHtml(sw.device_id)}">${escapeHtml(sw.name)}</option>`)
+              .join("");
+          } else {
+            targetSel.innerHTML = aps
+              .map((ap) => `<option value="${escapeHtml(ap.mac)}">${escapeHtml(ap.name || ap.mac)}</option>`)
+              .join("");
+          }
+        }
+        if (portInp) portInp.style.display = mode === "wired" ? "" : "none";
+        return;
+      }
+      if (action === "clone-max-devices") {
+        this._cloneMaxDevices = Math.max(10, Math.min(500, Math.floor(num(el.value, 250))));
         return;
       }
       if (action === "clone-anonymize") {
@@ -1225,11 +1517,17 @@ class HaSimulatorLabStudio extends HTMLElement {
                 .join("")}
             </select>
             <button class="btn" data-action="create-room">+ Add Room</button>
+            <button class="btn sm warn" data-action="prune-empty-rooms" title="Remove rooms and floors with no assigned devices or entities">Prune Empty Rooms</button>
           </div>
           <div class="pill-list">
             ${
               areas.length
-                ? areas.map((a) => `<span class="pill">${escapeHtml(a.name)}</span>`).join("")
+                ? areas
+                    .map(
+                      (a) =>
+                        `<span class="pill file-chip">${escapeHtml(a.name)} <button class="chip-x" type="button" data-action="delete-room" data-area-id="${escapeHtml(a.area_id)}" title="Remove room ${escapeHtml(a.name)}">✕</button></span>`
+                    )
+                    .join("")
                 : `<span class="muted">No rooms yet — apply a preset or add one above.</span>`
             }
           </div>
@@ -1447,6 +1745,7 @@ class HaSimulatorLabStudio extends HTMLElement {
         <div class="status-line">
           <span class="badge ok">${res.dry_run ? "PREVIEW" : "IMPORTED"}</span>
           ${isClone && res.registry_source ? `<span class="badge">${escapeHtml(res.registry_source)}</span>` : ""}
+          ${sum?.truncated ? `<span class="badge warn">TRUNCATED (raise Max Devices)</span>` : ""}
           ${sum ? `<span><strong>${num(sum.devices)}</strong> devices • <strong>${num(sum.areas)}</strong> areas • <strong>${num(sum.floors)}</strong> floors • ${num(sum.skipped)} skipped</span>` : ""}
           ${!isClone ? `<span><strong>${num(res.snapshots_count)}</strong> protocol snapshots</span>` : ""}
         </div>
@@ -1496,8 +1795,12 @@ class HaSimulatorLabStudio extends HTMLElement {
             </label>
           </div>
           <div class="check-row">
-            <label><input type="checkbox" data-action="clone-anonymize" ${this._cloneAnonymize ? "checked" : ""} /> Anonymize names, rooms & media</label>
-            <label><input type="checkbox" data-action="clone-replace" ${this._cloneReplace ? "checked" : ""} /> Replace existing virtual devices</label>
+            <label><input type="checkbox" data-action="clone-anonymize" ${this._cloneAnonymize ? "checked" : ""} /> Anonymize names & rooms (replaces with Floor 1 / Room 1 / generic labels — for sharing)</label>
+            <label><input type="checkbox" data-action="clone-replace" ${this._cloneReplace ? "checked" : ""} /> Replace existing virtual devices &amp; unused rooms</label>
+          </div>
+          <div class="inline-form" style="margin-top:6px">
+            <span class="muted">Secrets, tokens, GPS coordinates &amp; camera URLs are always stripped automatically.</span>
+            <label class="inline-num">Max devices <input class="mini-num" type="number" min="10" max="500" value="${num(this._cloneMaxDevices, 250)}" data-action="clone-max-devices" /></label>
           </div>
           <div class="toolbar" style="margin:10px 0 6px">
             <span class="muted" data-role="clone-domain-count">Domains (${this._cloneDomains.size}/${domains.length}):</span>
@@ -1541,9 +1844,10 @@ class HaSimulatorLabStudio extends HTMLElement {
             }
           </div>
           <div class="check-row" style="margin-top:10px">
-            <label><input type="checkbox" data-action="upload-anonymize" ${this._uploadAnonymize ? "checked" : ""} /> Anonymize IPs, MACs, SSIDs & names</label>
-            <label><input type="checkbox" data-action="upload-replace" ${this._uploadReplace ? "checked" : ""} /> Replace existing virtual devices</label>
+            <label><input type="checkbox" data-action="upload-anonymize" ${this._uploadAnonymize ? "checked" : ""} /> Anonymize names, rooms, IPs, MACs & SSIDs (for sharing)</label>
+            <label><input type="checkbox" data-action="upload-replace" ${this._uploadReplace ? "checked" : ""} /> Replace existing virtual devices &amp; unused rooms</label>
           </div>
+          <div class="muted" style="margin-top:4px">Secrets, tokens, GPS coordinates &amp; camera URLs are always stripped automatically.</div>
           <div class="btn-row" style="margin-top:12px">
             <button class="btn" data-action="run-file-import" data-dry-run="true" ${this._uploadBusy ? "disabled" : ""}>${this._uploadBusy ? "Working..." : "Preview Files"}</button>
             <button class="btn ok" data-action="run-file-import" data-dry-run="false" ${this._uploadBusy ? "disabled" : ""}>Import Files</button>
@@ -1687,6 +1991,87 @@ class HaSimulatorLabStudio extends HTMLElement {
       `;
     };
 
+    const copyChip = (label, val) =>
+      `<button type="button" class="cred-chip" data-action="copy-text" data-copy="${escapeHtml(val)}" data-label="${escapeHtml(label)}" title="Click to copy ${escapeHtml(label)}"><span>${escapeHtml(label)}:</span> <code>${escapeHtml(val)}</code></button>`;
+
+    const renderCredsBox = (d) => {
+      const st = d.state || {};
+      if (d.pack_id === "snmp") {
+        const hostPort = `${d.host}:${num(d.port, 161)}`;
+        const comm = st.community || "public";
+        const aliases = Array.isArray(st.v3_aliases) ? st.v3_aliases.join(", ") : "";
+        return `
+          <div class="conn-box">
+            <div class="conn-title">Connection &amp; Credentials (click any value to copy)</div>
+            <div class="cred-row">
+              ${copyChip("Host", hostPort)}
+              ${copyChip("v2c Community", comm)}
+              ${st.bridge_mac ? copyChip("Bridge MAC", st.bridge_mac) : ""}
+            </div>
+            ${
+              st.v3_enabled
+                ? `<div class="cred-row">
+                    <span class="badge ok">SNMPv3 ${escapeHtml(st.v3_security_level || "authPriv")}</span>
+                    ${copyChip("User", st.v3_user || "simadmin")}
+                    ${copyChip(`Auth (${st.v3_auth_protocol || "SHA"})`, st.v3_auth_key || "simauthpass123")}
+                    ${copyChip(`Priv (${st.v3_priv_protocol || "AES"})`, st.v3_priv_key || "simprivpass123")}
+                  </div>
+                  ${aliases ? `<div class="conn-note">Also accepts users: <code>${escapeHtml(aliases)}</code></div>` : ""}`
+                : `<div class="conn-note">SNMPv3 unavailable (PySNMP not installed in orchestrator) — use SNMPv2c community above.</div>`
+            }
+          </div>`;
+      }
+      if (d.pack_id === "unifi") {
+        const httpsUrl = st.tls_enabled ? `https://${d.host}:${num(st.https_port, 443)}` : "";
+        const httpUrl = `http://${d.host}:${num(d.port, 8443)}`;
+        return `
+          <div class="conn-box">
+            <div class="conn-title">UniFi Controller Credentials (click to copy)</div>
+            <div class="cred-row">
+              ${httpsUrl ? copyChip("HTTPS", httpsUrl) : ""}
+              ${copyChip("HTTP", httpUrl)}
+              ${copyChip("Site", st.site || "default")}
+              ${copyChip("User", st.username || "admin")}
+              ${copyChip("Pass", "simpass")}
+              <span class="badge warn">Verify SSL: OFF</span>
+            </div>
+          </div>`;
+      }
+      if (d.pack_id === "av_matrix") {
+        const isEp = st.protocol_family === "episode";
+        return `
+          <div class="conn-box">
+            <div class="conn-title">Connection &amp; Credentials (click to copy)</div>
+            <div class="cred-row">
+              ${copyChip(isEp ? "TCP" : "UDP", `${d.host}:${num(d.port)}`)}
+              ${isEp ? copyChip("User", st.username || "episode") : `<span class="badge">Auth: None</span>`}
+              ${isEp ? copyChip("Pass", st.password || "(blank)") : ""}
+              ${st.mac_address ? copyChip("MAC", st.mac_address) : ""}
+            </div>
+          </div>`;
+      }
+      if (d.pack_id === "mqtt") {
+        return `<div class="conn-box"><div class="cred-row">${copyChip("Broker", `${d.host}:${num(d.port, 1883)}`)}<span class="badge">Auth: Anonymous / any</span></div></div>`;
+      }
+      if (d.pack_id === "modbus") {
+        return `<div class="conn-box"><div class="cred-row">${copyChip("TCP", `${d.host}:${num(d.port, 502)}`)}<span class="badge">Unit ID: 1 (any)</span></div></div>`;
+      }
+      if (d.pack_id === "http_rest") {
+        return `<div class="conn-box"><div class="cred-row">${copyChip("URL", `http://${d.host}:${num(d.port)}/api/status`)}<span class="conn-note">Also: /api/sensors, /api/relay</span></div></div>`;
+      }
+      if (d.pack_id === "mdns_ssdp") {
+        return `<div class="conn-box"><div class="cred-row">${copyChip("UDP", `${d.host}:${num(d.port)}`)}${st.ssdp_st ? copyChip("ST", st.ssdp_st) : ""}</div></div>`;
+      }
+      return "";
+    };
+
+    const topology = orch.topology || { attachments: [], ap_bindings: {}, switch_links: [], mac_directory: {} };
+    const macDir = topology.mac_directory || {};
+    const apBindings = topology.ap_bindings || {};
+    const switchLinks = Array.isArray(topology.switch_links) ? topology.switch_links : [];
+    const snmpDevices = devices.filter((x) => x.pack_id === "snmp");
+    const snmpSwitches = snmpDevices.filter((x) => x.template_id !== "network_gateway");
+
     const renderEndpointCard = (d) => {
       const st = d.state || {};
       const canReset = ["snmp", "unifi", "av_matrix"].includes(d.pack_id);
@@ -1694,8 +2079,13 @@ class HaSimulatorLabStudio extends HTMLElement {
 
       if (d.pack_id === "snmp") {
         const ports = Array.isArray(st.ports) ? st.ports : [];
+        const isGateway = d.template_id === "network_gateway";
         const expanded = this._expandedSnmpPorts.has(d.device_id);
         const visiblePorts = expanded ? ports : ports.slice(0, 8);
+        const peerSnmp = snmpDevices.filter((x) => x.device_id !== d.device_id);
+        const myLinks = switchLinks.filter(
+          (lk) => lk.device_a === d.device_id || lk.device_b === d.device_id
+        );
         extraHtml = `
           <div class="pill-list">
             <span class="pill">CPU ${num(st.cpu_pct).toFixed(1)}%</span>
@@ -1705,6 +2095,71 @@ class HaSimulatorLabStudio extends HTMLElement {
             ${st.v3_enabled ? `<span class="badge ok">SNMPv3</span>` : ""}
           </div>
           ${
+            !isGateway && ports.length
+              ? `<div class="sub-section">
+                  <div class="sub-head"><span>+ Connect Wired Device or Standalone AP (FDB / ARP / LLDP / ICMP)</span></div>
+                  <div class="attach-form">
+                    <input type="text" placeholder="Device name (e.g. Lab NAS or Hallway AP)" data-attach-name="${escapeHtml(d.device_id)}" />
+                    <select data-attach-kind="${escapeHtml(d.device_id)}">
+                      <option value="wired">Wired (Non-WiFi)</option>
+                      <option value="ap">Access Point (LLDP)</option>
+                    </select>
+                    <select data-attach-port="${escapeHtml(d.device_id)}">
+                      ${ports
+                        .map(
+                          (pt) =>
+                            `<option value="${num(pt.if_index)}">P${num(pt.if_index)} (${escapeHtml(pt.name)})</option>`
+                        )
+                        .join("")}
+                    </select>
+                    <select data-attach-vlan="${escapeHtml(d.device_id)}">
+                      <option value="10">VLAN 10</option>
+                      <option value="20">VLAN 20</option>
+                    </select>
+                    <input type="text" placeholder="IP (Auto)" data-attach-ip="${escapeHtml(d.device_id)}" class="mini-text" />
+                    <input type="text" placeholder="MAC (Auto)" data-attach-mac="${escapeHtml(d.device_id)}" class="mini-text" />
+                    <button class="btn sm primary" data-action="topo-attach" data-device-id="${escapeHtml(d.device_id)}">Connect</button>
+                  </div>
+                </div>`
+              : ""
+          }
+          ${
+            peerSnmp.length && ports.length
+              ? `<div class="sub-section">
+                  <div class="sub-head"><span>Switch / Gateway Uplinks (LLDP)</span></div>
+                  ${myLinks
+                    .map(
+                      (lk) => `
+                        <div class="unifi-row">
+                          <span><strong>${escapeHtml(lk.device_a_name)}</strong> ${escapeHtml(lk.port_a_name)} ↔ <strong>${escapeHtml(lk.device_b_name)}</strong> ${escapeHtml(lk.port_b_name)}</span>
+                          <button class="btn sm danger" data-action="topo-unlink" data-link-id="${escapeHtml(lk.id)}">Unlink</button>
+                        </div>`
+                    )
+                    .join("")}
+                  <div class="attach-form">
+                    <select data-link-local-port="${escapeHtml(d.device_id)}">
+                      ${ports
+                        .map(
+                          (pt) =>
+                            `<option value="${num(pt.if_index)}">Local P${num(pt.if_index)} (${escapeHtml(pt.name)})</option>`
+                        )
+                        .join("")}
+                    </select>
+                    <select data-link-peer="${escapeHtml(d.device_id)}">
+                      ${peerSnmp
+                        .map(
+                          (pr) =>
+                            `<option value="${escapeHtml(pr.device_id)}">${escapeHtml(pr.name)}</option>`
+                        )
+                        .join("")}
+                    </select>
+                    <input class="mini-num" type="number" min="1" max="48" value="1" data-link-peer-port="${escapeHtml(d.device_id)}" title="Peer port index" />
+                    <button class="btn sm ok" data-action="topo-link" data-device-id="${escapeHtml(d.device_id)}">Link (LLDP)</button>
+                  </div>
+                </div>`
+              : ""
+          }
+          ${
             ports.length
               ? `<div class="sub-section">
                   <div class="sub-head">
@@ -1713,8 +2168,27 @@ class HaSimulatorLabStudio extends HTMLElement {
                   </div>
                   <div class="port-grid">
                     ${visiblePorts
-                      .map(
-                        (pt) => `
+                      .map((pt) => {
+                        const macs = Array.isArray(pt.macs) ? pt.macs : [];
+                        const nb = pt.lldp_neighbor;
+                        const connChips = [
+                          ...(nb
+                            ? [
+                                `<span class="pill lldp">LLDP → ${escapeHtml(nb.sys_name || "")} (${escapeHtml(nb.port_id || "")})</span>`,
+                              ]
+                            : []),
+                          ...macs.map((m) => {
+                            const info = macDir[String(m).toLowerCase()];
+                            const label = info
+                              ? `${info.name}${info.ip ? ` (${info.ip})` : ""}`
+                              : m;
+                            const detBtn = info?.detachable
+                              ? ` <button class="chip-x" type="button" data-action="topo-detach" data-mac="${escapeHtml(m)}" title="Disconnect ${escapeHtml(label)}">✕</button>`
+                              : "";
+                            return `<span class="pill conn-dev" title="${escapeHtml(m)}">${escapeHtml(label)}${detBtn}</span>`;
+                          }),
+                        ];
+                        return `
                           <div class="port-row">
                             <div class="port-label">
                               <span class="dot ${pt.oper_up ? "up" : "down"}"></span>
@@ -1726,8 +2200,9 @@ class HaSimulatorLabStudio extends HTMLElement {
                               ${pt.poe_supported ? `<button class="btn sm ${pt.poe_enabled ? "ok" : ""}" data-action="snmp-port-poe" data-device-id="${escapeHtml(d.device_id)}" data-if-index="${num(pt.if_index)}" data-next-val="${pt.poe_enabled ? "false" : "true"}">PoE ${pt.poe_enabled ? `${(num(pt.poe_mw) / 1000).toFixed(1)}W` : "Off"}</button>` : ""}
                               <button class="btn sm" data-action="snmp-port-errors" data-device-id="${escapeHtml(d.device_id)}" data-if-index="${num(pt.if_index)}">+25 Err</button>
                             </div>
-                          </div>`
-                      )
+                            ${connChips.length ? `<div class="port-conns">${connChips.join("")}</div>` : ""}
+                          </div>`;
+                      })
                       .join("")}
                   </div>
                 </div>`
@@ -1800,6 +2275,8 @@ class HaSimulatorLabStudio extends HTMLElement {
                       .map((ap) => {
                         const isOnline = num(ap.state) === 1;
                         const isMesh = ap.uplink?.type === "wireless";
+                        const apMacL = String(ap.mac || "").toLowerCase();
+                        const bind = apBindings[apMacL];
                         return `
                           <div class="unifi-row">
                             <div>
@@ -1807,7 +2284,22 @@ class HaSimulatorLabStudio extends HTMLElement {
                               <span class="muted">${escapeHtml(ap.model || "")} • ${escapeHtml(ap.ip || "")}</span>
                               <span class="badge ${isMesh ? "warn" : ""}">${isMesh ? "mesh" : "wire"}</span>
                             </div>
-                            <button class="btn sm ${isOnline ? "ok" : "err"}" data-action="unifi-ap-toggle" data-device-id="${escapeHtml(d.device_id)}" data-mac="${escapeHtml(ap.mac)}" data-next-online="${isOnline ? "false" : "true"}">${isOnline ? "ONLINE" : "OFFLINE"}</button>
+                            <div class="btn-row">
+                              ${
+                                !isMesh && snmpSwitches.length
+                                  ? `<select data-action="topo-bind-ap" data-mac="${escapeHtml(ap.mac)}" data-ap-sw="${escapeHtml(apMacL)}" title="Connected SNMP switch">
+                                      ${snmpSwitches
+                                        .map(
+                                          (sw) =>
+                                            `<option value="${escapeHtml(sw.device_id)}" ${bind?.switch_id === sw.device_id ? "selected" : ""}>${escapeHtml(sw.name)}</option>`
+                                        )
+                                        .join("")}
+                                    </select>
+                                    <input class="mini-num" type="number" min="1" max="48" value="${num(bind?.if_index, 1)}" data-action="topo-bind-ap" data-mac="${escapeHtml(ap.mac)}" data-ap-port="${escapeHtml(apMacL)}" title="Switch port index" />`
+                                  : ""
+                              }
+                              <button class="btn sm ${isOnline ? "ok" : "err"}" data-action="unifi-ap-toggle" data-device-id="${escapeHtml(d.device_id)}" data-mac="${escapeHtml(ap.mac)}" data-next-online="${isOnline ? "false" : "true"}">${isOnline ? "ONLINE" : "OFFLINE"}</button>
+                            </div>
                           </div>`;
                       })
                       .join("")}
@@ -1815,6 +2307,27 @@ class HaSimulatorLabStudio extends HTMLElement {
                 </div>`
               : ""
           }
+          <div class="sub-section">
+            <div class="sub-head"><span>+ Add Client (Wireless or Wired Switch Port)</span></div>
+            <div class="attach-form">
+              <input type="text" placeholder="Client name" data-ucli-name="${escapeHtml(d.device_id)}" />
+              <select data-action="ucli-mode-change" data-device-id="${escapeHtml(d.device_id)}" data-ucli-mode="${escapeHtml(d.device_id)}">
+                <option value="wireless">Wireless</option>
+                ${snmpSwitches.length ? `<option value="wired">Wired</option>` : ""}
+              </select>
+              <select data-ucli-target="${escapeHtml(d.device_id)}">
+                ${aps
+                  .map((ap) => `<option value="${escapeHtml(ap.mac)}">${escapeHtml(ap.name || ap.mac)}</option>`)
+                  .join("")}
+              </select>
+              <input class="mini-num" type="number" min="1" max="48" value="5" data-ucli-port="${escapeHtml(d.device_id)}" style="display:none" title="Switch port index" />
+              <select data-ucli-vlan="${escapeHtml(d.device_id)}">
+                <option value="10">VLAN 10</option>
+                <option value="20">VLAN 20</option>
+              </select>
+              <button class="btn sm primary" data-action="unifi-add-client" data-device-id="${escapeHtml(d.device_id)}">+ Add Client</button>
+            </div>
+          </div>
           ${
             clients.length
               ? `<div class="sub-section">
@@ -1828,7 +2341,7 @@ class HaSimulatorLabStudio extends HTMLElement {
                           <div class="unifi-row">
                             <div>
                               <strong>${escapeHtml(cl.name || cl.hostname || cl.mac)}</strong>
-                              <span class="muted">${escapeHtml(cl.ip || "")}</span>
+                              <span class="muted">${escapeHtml(cl.ip || "")}${cl.is_wired ? ` • wired P${num(cl.sw_port, 1)}` : ""}</span>
                             </div>
                             <div class="btn-row">
                               ${
@@ -1844,6 +2357,7 @@ class HaSimulatorLabStudio extends HTMLElement {
                                   : ""
                               }
                               <button class="btn sm ${isOnline ? "ok" : "err"}" data-action="unifi-client-toggle" data-device-id="${escapeHtml(d.device_id)}" data-mac="${escapeHtml(cl.mac)}" data-next-online="${isOnline ? "false" : "true"}">${isOnline ? "ONLINE" : "OFFLINE"}</button>
+                              <button class="btn sm danger" data-action="unifi-remove-client" data-mac="${escapeHtml(cl.mac)}" title="Remove client">✕</button>
                             </div>
                           </div>`;
                       })
@@ -1868,6 +2382,7 @@ class HaSimulatorLabStudio extends HTMLElement {
             <code>${escapeHtml(d.protocol)}://${escapeHtml(d.host)}:${num(d.port)}</code>
             <span class="badge">${escapeHtml(d.template_id)}</span>
           </div>
+          ${renderCredsBox(d)}
           ${extraHtml}
           <div class="btn-row" style="margin-top:10px">
             ${canReset ? `<button class="btn sm" data-action="orch-dev-reset" data-device-id="${escapeHtml(d.device_id)}">Reset</button>` : ""}
@@ -2030,6 +2545,94 @@ class HaSimulatorLabStudio extends HTMLElement {
               </div>`
         }
       </div>
+
+      ${
+        snmpDevices.length
+          ? (() => {
+              const attachments = Array.isArray(topology.attachments) ? topology.attachments : [];
+              const swNameMap = Object.fromEntries(snmpDevices.map((x) => [x.device_id, x.name]));
+              return `
+                <div class="panel" style="margin-bottom:16px">
+                  <div class="dev-head">
+                    <h3>Network Topology Builder (FDB / MAC / ARP / LLDP)</h3>
+                    <div class="btn-row">
+                      <button class="btn sm primary" data-action="topo-auto-wire">Auto-Wire Switches, Gateway &amp; APs</button>
+                      <button class="btn sm" data-action="orch-reconcile">Reconcile MIBs</button>
+                    </div>
+                  </div>
+                  <p class="muted">Populates standard <code>IF-MIB</code>, <code>IP-MIB</code> (ARP + <code>ipForwarding</code>), <code>BRIDGE-MIB</code>/<code>Q-BRIDGE-MIB</code> (FDB), and <code>LLDP-MIB</code> (including WLAN AP capabilities) for <strong>SNMP Network Manager</strong>.</p>
+                  ${
+                    snmpDevices.length >= 2
+                      ? `<div class="sub-section">
+                          <div class="sub-head"><span>Switches &amp; Gateways Uplinks (${switchLinks.length} active)</span></div>
+                          <div class="sub-list">
+                            ${switchLinks
+                              .map(
+                                (lk) => `
+                                  <div class="unifi-row">
+                                    <span><strong>${escapeHtml(lk.device_a_name)}</strong> ${escapeHtml(lk.port_a_name)} ↔ <strong>${escapeHtml(lk.device_b_name)}</strong> ${escapeHtml(lk.port_b_name)}</span>
+                                    <button class="btn sm danger" data-action="topo-unlink" data-link-id="${escapeHtml(lk.id)}">Unlink</button>
+                                  </div>`
+                              )
+                              .join("")}
+                          </div>
+                          <div class="attach-form" style="margin-top:8px">
+                            <select data-role="tb-dev-a">
+                              ${snmpDevices.map((s, i) => `<option value="${escapeHtml(s.device_id)}" ${i === 0 ? "selected" : ""}>${escapeHtml(s.name)}</option>`).join("")}
+                            </select>
+                            <input class="mini-num" type="number" min="1" max="48" value="48" data-role="tb-port-a" title="Device A port" />
+                            <span class="muted">↔</span>
+                            <select data-role="tb-dev-b">
+                              ${snmpDevices.map((s, i) => `<option value="${escapeHtml(s.device_id)}" ${i === 1 ? "selected" : ""}>${escapeHtml(s.name)}</option>`).join("")}
+                            </select>
+                            <input class="mini-num" type="number" min="1" max="48" value="1" data-role="tb-port-b" title="Device B port" />
+                            <button class="btn sm ok" data-action="topo-builder-link">Link (LLDP + FDB)</button>
+                          </div>
+                        </div>`
+                      : ""
+                  }
+                  ${
+                    snmpSwitches.length
+                      ? `<div class="sub-section">
+                          <div class="sub-head"><span>Random Non-WiFi Wired Devices &amp; Attachments (${attachments.length})</span></div>
+                          <div class="attach-form">
+                            <label class="muted">Count <input class="mini-num" type="number" min="1" max="24" value="6" data-role="tb-gen-count" /></label>
+                            <select data-role="tb-gen-switch">
+                              <option value="all">All Switches</option>
+                              ${snmpSwitches.map((s) => `<option value="${escapeHtml(s.device_id)}">${escapeHtml(s.name)}</option>`).join("")}
+                            </select>
+                            <select data-role="tb-gen-vlan">
+                              <option value="mixed">Mixed VLAN 10 / 20</option>
+                              <option value="10">VLAN 10 (Main LAN)</option>
+                              <option value="20">VLAN 20 (IoT / Security)</option>
+                            </select>
+                            <button class="btn sm primary" data-action="topo-generate-wired">Generate Random Wired Devices</button>
+                            ${attachments.length ? `<button class="btn sm danger" data-action="topo-clear-wired">Clear All</button>` : ""}
+                          </div>
+                          ${
+                            attachments.length
+                              ? `<div class="pill-list" style="margin-top:8px">
+                                  ${attachments
+                                    .map(
+                                      (att) =>
+                                        `<span class="pill ${att.kind === "ap" ? "lldp" : "conn-dev"}" title="${escapeHtml(att.mac || "")}">
+                                          <strong>${escapeHtml(att.name)}</strong>
+                                          <span class="muted">${escapeHtml(att.ip || "")} • ${escapeHtml(swNameMap[att.switch_id] || att.switch_id)} P${num(att.if_index)}</span>
+                                          <span class="badge ${att.online ? "ok" : "err"}">${att.kind === "ap" ? "AP" : "wired"}</span>
+                                          <button class="chip-x" type="button" data-action="topo-detach" data-mac="${escapeHtml(att.mac)}" title="Disconnect">✕</button>
+                                        </span>`
+                                    )
+                                    .join("")}
+                                </div>`
+                              : ""
+                          }
+                        </div>`
+                      : ""
+                  }
+                </div>`;
+            })()
+          : ""
+      }
 
       <h3>Open-Standard Packs</h3>
       <div class="device-grid" style="margin:8px 0 16px">${openPacks.map(renderPackCard).join("")}</div>
@@ -2225,6 +2828,21 @@ class HaSimulatorLabStudio extends HTMLElement {
         .btn.danger { background: rgba(239,68,68,0.2); border-color: rgba(239,68,68,0.5); color: #fecaca; }
         input, select, textarea { background: #0f172a; border: 1px solid var(--border); color: #f8fafc; border-radius: 8px; padding: 6px 9px; font-size: 12px; }
         .mini-num { width: 70px; }
+        .mini-text { width: 110px; }
+        .inline-num { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #cbd5e1; margin-left: auto; }
+        .conn-box { margin-top: 8px; padding: 8px 10px; border-radius: 9px; background: rgba(2,6,23,0.6); border: 1px solid rgba(56,189,248,0.28); display: flex; flex-direction: column; gap: 5px; }
+        .conn-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #7dd3fc; }
+        .cred-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+        .cred-chip { background: var(--card); border: 1px solid var(--border); border-radius: 6px; color: #e2e8f0; padding: 3px 7px; font-size: 11px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+        .cred-chip:hover { border-color: var(--accent); background: rgba(56,189,248,0.14); }
+        .cred-chip span { color: #94a3b8; }
+        .cred-chip code { color: #f8fafc; font-weight: 600; }
+        .conn-note { font-size: 10px; color: #94a3b8; }
+        .attach-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+        .attach-form input[type="text"] { min-width: 90px; flex: 1 1 120px; }
+        .port-conns { width: 100%; display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
+        .pill.lldp { border-color: rgba(56,189,248,0.45); color: #bae6fd; background: rgba(56,189,248,0.12); }
+        .pill.conn-dev { display: inline-flex; align-items: center; gap: 4px; border-color: rgba(34,197,94,0.35); color: #bbf7d0; background: rgba(34,197,94,0.1); }
         .pill-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
         .pill { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); }
         .file-chip { display: inline-flex; align-items: center; gap: 5px; }

@@ -2,6 +2,27 @@
 
 All notable changes to **HA Simulator Lab** will be documented in this file.
 
+## [Unreleased]
+
+### ✨ Added
+- **Network Topology Builder** (`simulators/orchestrator.py`, `websocket_api.py`, `ha-simulator-lab-card.js`): persisted `topology_links.json`, 1-click `auto-wire` (switches ↔ gateway + wired UniFi APs), random non-WiFi wired device generator (`generate-wired`) & `clear-wired`, per-port wired/standalone-AP `attach`/`detach`, `bind-ap`, and bidirectional `link-switches`/`unlink-switches`.
+- **Visible Connection & Credential Copy Chips** across SNMP, UniFi, AV Matrix, MQTT, Modbus, HTTP/REST, and mDNS/SSDP endpoint cards in the Studio UI.
+- **Room & Floor Pruning**: `remove_room` and `prune_empty_rooms` WebSocket commands plus **Prune Empty Rooms** and per-room `✕` buttons in **Home Builder**.
+- **Clone & Import Limit Control**: **Max devices** input (10–500) and `TRUNCATED` preview badge in **Clone & Import**.
+- Refreshed documentation screenshots (`studio-clone-import.png`, `studio-protocol-packs.png`, `studio-protocol-controls.png`) and added `studio-topology-builder.png`.
+
+### ⚡ Improved
+- Unique per-switch synthetic `bridge_mac` and `ifPhysAddress` values plus standard MIB completeness (`ipForwarding`, `ipAdEntAddr`, `lldpRemSysCapEnabled` `0x2000`/`0x2800`/`0x3000`).
+- Full `aiounifi` / Home Assistant UniFi payload completeness in `simulators/packs/unifi_pack.py` (`version`, `board_rev`, `considered_lost_at`, `sys_stats`, `system-stats`, `get_sysinfo()`, `get_sites()`, `get_wlanconf()`, and client traffic fields).
+
+### 🐛 Fixed
+- API clone and file import name retention: anonymization now defaults unchecked, preserves HA `friendly_name`, combines `device.name` + `original_name` for registry-only imports, and matches WebSocket reply `id` values.
+- `replace=True` now prunes unused rooms and orphaned floors using HA 2027.9-safe `async_entries_for_area`.
+- Updated `climate.py` from deprecated `_attr_temperature_unit` to `_attr_native_temperature_unit` (HA 2027.11 compatibility).
+- Added HTTP-safe clipboard copy fallback (`document.execCommand("copy")`) for non-HTTPS origins in `ha-simulator-lab-card.js`.
+- Removed bogus seeded Port-1 `lab-gateway` LLDP neighbor and sample FDB/ARP entries from `snmp_pack.py`, and scoped the `pysnmp` AES-CFB `CryptographyDeprecationWarning` filter.
+- Updated `tools/check_privacy_leaks.py` to ignore gitignored `.env` and `.sim_lab_target.env` files.
+
 ## [0.1.0-beta.1] - 2026-12-30
 
 ### ✨ Added

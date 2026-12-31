@@ -49,7 +49,7 @@ async def async_setup_entry(
 class SimulatorVirtualClimate(SimulatorVirtualEntity, ClimateEntity):
     """Virtual smart thermostat."""
 
-    _attr_temperature_unit = UnitOfTemperature.FAHRENHEIT
+    _attr_native_temperature_unit = UnitOfTemperature.FAHRENHEIT
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL, HVACMode.HEAT_COOL]
     _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
     _attr_min_temp = 50.0

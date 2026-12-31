@@ -115,10 +115,10 @@ class VirtualHomeManager:
         """Load persisted virtual home state from HA Store."""
         raw = await self._store.async_load()
         if isinstance(raw, dict):
-            devices = raw.get("devices")
+            stored_devices = raw.get("devices")
             settings = raw.get("settings")
             snapshots = raw.get("snapshots")
-            self._devices = copy.deepcopy(devices) if isinstance(devices, dict) else {}
+            self._devices = copy.deepcopy(stored_devices) if isinstance(stored_devices, dict) else {}
             if isinstance(settings, dict):
                 self._settings.update(copy.deepcopy(settings))
             self._snapshots = copy.deepcopy(snapshots) if isinstance(snapshots, dict) else {}
@@ -318,6 +318,84 @@ class VirtualHomeManager:
             "floor_id": getattr(created, "floor_id", None),
             "created": True,
         }
+
+    def _is_area_in_use(self, area_id: str) -> bool:
+        """Return True if any HA device or entity is assigned to ``area_id``."""
+        dev_reg = dr.async_get(self.hass)
+        if dev_reg is not None:
+            raw_devs = getattr(dev_reg, "devices", None)
+            if type(raw_devs) is dict:
+                if any(getattr(d, "area_id", None) == area_id for d in raw_devs.values()):
+                    return True
+            else:
+                entries_fn = getattr(dr, "async_entries_for_area", None)
+                if callable(entries_fn) and entries_fn(dev_reg, area_id):
+                    return True
+        ent_reg = er.async_get(self.hass)
+        if ent_reg is not None:
+            raw_ents = getattr(ent_reg, "entities", None)
+            if type(raw_ents) is dict:
+                if any(getattr(e, "area_id", None) == area_id for e in raw_ents.values()):
+                    return True
+            else:
+                entries_fn = getattr(er, "async_entries_for_area", None)
+                if callable(entries_fn) and entries_fn(ent_reg, area_id):
+                    return True
+        return False
+
+    async def async_remove_room(self, area_id: str) -> dict[str, Any]:
+        """Delete a Home Assistant area by ID."""
+        clean_id = str(area_id or "").strip()
+        if not clean_id:
+            raise ValueError("area_id is required")
+        area_reg = ar.async_get(self.hass)
+        if area_reg is None:
+            raise RuntimeError("Area registry unavailable")
+        existing_ids = {a.id for a in area_reg.async_list_areas()}
+        if clean_id not in existing_ids:
+            raise KeyError(f"Unknown area: {clean_id}")
+        area_reg.async_delete(clean_id)
+        return {"deleted": clean_id}
+
+    async def async_prune_empty_rooms_and_floors(
+        self,
+        keep_area_names: set[str] | None = None,
+        keep_floor_names: set[str] | None = None,
+    ) -> dict[str, int]:
+        """Delete empty rooms (unused by any device/entity) and orphaned floors."""
+        areas_removed = 0
+        floors_removed = 0
+
+        area_reg = ar.async_get(self.hass)
+        if area_reg is not None and hasattr(area_reg, "async_delete"):
+            keep_a = {n.lower() for n in keep_area_names} if keep_area_names is not None else None
+            for area in list(area_reg.async_list_areas()):
+                if self._is_area_in_use(area.id):
+                    continue
+                if keep_a is not None and area.name.lower() in keep_a:
+                    continue
+                area_reg.async_delete(area.id)
+                areas_removed += 1
+
+        floor_reg = fr.async_get(self.hass)
+        if floor_reg is not None and hasattr(floor_reg, "async_delete"):
+            used_floor_ids: set[str] = set()
+            if area_reg is not None:
+                used_floor_ids = {
+                    str(getattr(a, "floor_id", ""))
+                    for a in area_reg.async_list_areas()
+                    if getattr(a, "floor_id", None)
+                }
+            keep_f = {n.lower() for n in keep_floor_names} if keep_floor_names is not None else None
+            for floor in list(floor_reg.async_list_floors()):
+                if floor.floor_id in used_floor_ids:
+                    continue
+                if keep_f is not None and floor.name.lower() in keep_f:
+                    continue
+                floor_reg.async_delete(floor.floor_id)
+                floors_removed += 1
+
+        return {"areas_removed": areas_removed, "floors_removed": floors_removed}
 
     async def async_apply_home_preset(self, preset_id: str) -> dict[str, Any]:
         """Create missing floors and rooms from a generic home preset."""
@@ -641,8 +719,27 @@ class VirtualHomeManager:
             raise ValueError("Profile 'devices' must be a list")
 
         removed = 0
+        areas_removed = 0
+        floors_removed = 0
         if replace:
             removed = await self.async_reset_all_devices()
+            incoming_areas = {
+                str(rm["name"]).strip().lower()
+                for rm in (profile.get("areas") if isinstance(profile.get("areas"), list) else [])
+                if isinstance(rm, dict) and rm.get("name")
+            }
+            incoming_floors = {
+                str(fl["name"]).strip().lower()
+                for fl in (profile.get("floors") if isinstance(profile.get("floors"), list) else [])
+                if isinstance(fl, dict) and fl.get("name")
+            }
+            if incoming_areas or incoming_floors:
+                pruned = await self.async_prune_empty_rooms_and_floors(
+                    keep_area_names=incoming_areas if incoming_areas else None,
+                    keep_floor_names=incoming_floors,
+                )
+                areas_removed = pruned["areas_removed"]
+                floors_removed = pruned["floors_removed"]
 
         settings_in = profile.get("settings")
         if isinstance(settings_in, dict) and settings_in.get("default_ssid"):
@@ -702,6 +799,8 @@ class VirtualHomeManager:
 
         return {
             "removed": removed,
+            "areas_removed": areas_removed,
+            "floors_removed": floors_removed,
             "floors_created": floors_created,
             "areas_created": areas_created,
             "devices_created": created_count,

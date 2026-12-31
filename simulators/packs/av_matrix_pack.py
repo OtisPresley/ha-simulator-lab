@@ -396,6 +396,8 @@ class _EpisodeAmpState:
                 "protocol_family": "episode",
                 "model": self.model,
                 "mac_address": self.mac_address,
+                "username": self.username,
+                "password": self.password or "(blank / any)",
                 "power_save": self.power_save,
                 "zone_count": self.zone_count,
                 "active_zones": sum(1 for z in self.zones.values() if z["power"] == "on"),

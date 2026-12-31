@@ -42,6 +42,8 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
         ws_get_state,
         ws_apply_preset,
         ws_create_room,
+        ws_remove_room,
+        ws_prune_empty_rooms,
         ws_add_device,
         ws_generate_devices,
         ws_update_device,
@@ -147,6 +149,46 @@ async def ws_create_room(
         connection.send_result(msg["id"], res)
     except (ValueError, RuntimeError) as err:
         connection.send_error(msg["id"], "create_failed", str(err))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/remove_room",
+        vol.Required("area_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_remove_room(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    rt = _get_runtime(hass)
+    if not rt:
+        connection.send_error(msg["id"], "not_configured", "HA Simulator Lab is not configured")
+        return
+    try:
+        res = await rt["virtual_manager"].async_remove_room(msg["area_id"])
+        connection.send_result(msg["id"], res)
+    except (ValueError, KeyError, RuntimeError) as err:
+        connection.send_error(msg["id"], "remove_failed", str(err))
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/prune_empty_rooms"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_prune_empty_rooms(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    rt = _get_runtime(hass)
+    if not rt:
+        connection.send_error(msg["id"], "not_configured", "HA Simulator Lab is not configured")
+        return
+    res = await rt["virtual_manager"].async_prune_empty_rooms_and_floors()
+    connection.send_result(msg["id"], res)
 
 
 @websocket_api.websocket_command(
@@ -634,6 +676,7 @@ async def ws_orchestrator_status(
                 "telemetry_sim": state_data.get("telemetry_sim"),
                 "port_stress": state_data.get("port_stress"),
                 "ping_responder": state_data.get("ping_responder"),
+                "topology": state_data.get("topology"),
                 "ipam": state_data.get("ipam"),
                 "recent_events": state_data.get("recent_events", []),
             },
@@ -713,6 +756,29 @@ async def ws_orchestrator_action(
             )
         elif action == "reconcile":
             status, body = await _async_orch_request(hass, orch_url, "POST", "/api/reconcile", {})
+        elif action in (
+            "topology_attach",
+            "topology_detach",
+            "topology_bind_ap",
+            "topology_link_switches",
+            "topology_unlink_switches",
+            "topology_auto_wire",
+            "topology_generate_wired",
+            "topology_clear_wired",
+        ):
+            topo_routes = {
+                "topology_attach": "/api/topology/attach",
+                "topology_detach": "/api/topology/detach",
+                "topology_bind_ap": "/api/topology/bind-ap",
+                "topology_link_switches": "/api/topology/link-switches",
+                "topology_unlink_switches": "/api/topology/unlink-switches",
+                "topology_auto_wire": "/api/topology/auto-wire",
+                "topology_generate_wired": "/api/topology/generate-wired",
+                "topology_clear_wired": "/api/topology/clear-wired",
+            }
+            status, body = await _async_orch_request(
+                hass, orch_url, "POST", topo_routes[action], msg.get("payload") or {}
+            )
         elif action in (
             "auto_roam",
             "auto_roam_trigger",

@@ -448,8 +448,9 @@ def build_profile_from_ha_data(
             }
         )
 
-    # Device registry area lookup
+    # Device registry area & display name lookup
     device_area_map: dict[str, str] = {}
+    device_name_map: dict[str, str] = {}
     for dev in devices or []:
         if not isinstance(dev, dict):
             continue
@@ -457,6 +458,9 @@ def build_profile_from_ha_data(
         aid = str(dev.get("area_id") or "").strip()
         if did and aid:
             device_area_map[did] = aid
+        dname = str(dev.get("name_by_user") or dev.get("name") or "").strip()
+        if did and dname:
+            device_name_map[did] = dname
 
     # Entity registry lookup
     ent_reg_map: dict[str, dict[str, Any]] = {}
@@ -524,10 +528,23 @@ def build_profile_from_ha_data(
         name_override = None
         area_id = None
         if ent_meta:
-            name_override = ent_meta.get("name") or ent_meta.get("original_name")
             area_id = ent_meta.get("area_id")
             if not area_id and ent_meta.get("device_id"):
                 area_id = device_area_map.get(str(ent_meta["device_id"]))
+            # Preserve HA's composed friendly_name from /api/states when available;
+            # only fall back to registry names when states lack friendly_name.
+            if not str(raw_attrs.get("friendly_name") or "").strip():
+                raw_ent_name = str(ent_meta.get("name") or ent_meta.get("original_name") or "").strip()
+                dev_name = device_name_map.get(str(ent_meta.get("device_id") or ""), "")
+                if dev_name and raw_ent_name:
+                    if raw_ent_name.lower().startswith(dev_name.lower()):
+                        name_override = raw_ent_name
+                    elif raw_ent_name.lower() in dev_name.lower():
+                        name_override = dev_name
+                    else:
+                        name_override = f"{dev_name} {raw_ent_name}".strip()
+                else:
+                    name_override = raw_ent_name or dev_name or None
 
         area_name = area_id_to_name.get(str(area_id)) if area_id else None
         next_idx = anon_counter.get(domain, 0) + 1
@@ -980,7 +997,12 @@ async def _async_fetch_registries_ws(
 
             for msg_id, bucket, cmd_type in commands:
                 await ws.send_json({"id": msg_id, "type": cmd_type})
-                reply = await ws.receive_json()
+                reply = None
+                for _ in range(5):
+                    candidate = await ws.receive_json()
+                    if isinstance(candidate, dict) and (candidate.get("id") == msg_id or "id" not in candidate):
+                        reply = candidate
+                        break
                 if isinstance(reply, dict) and reply.get("success") and isinstance(reply.get("result"), list):
                     result[bucket] = reply["result"]
         return result

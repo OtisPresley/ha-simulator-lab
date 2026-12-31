@@ -636,6 +636,26 @@ async def test_unifi_https_proxy_wss_and_mesh_cascade() -> None:
 
         status, _, sites = await asyncio.to_thread(_https_exchange, "127.0.0.1", https_port, "GET", "/api/self/sites")
         assert status == 200 and sites["data"][0]["name"] == "default"
+        for key in ("attr_hidden_id", "attr_no_delete", "_id", "desc", "name", "role"):
+            assert key in sites["data"][0]
+
+        status, _, sysinfo = await asyncio.to_thread(
+            _https_exchange, "127.0.0.1", https_port, "GET", "/proxy/network/api/s/default/stat/sysinfo"
+        )
+        assert status == 200
+        for key in (
+            "anonymous_controller_id",
+            "hostname",
+            "ip_addrs",
+            "is_cloud_console",
+            "name",
+            "previous_version",
+            "ubnt_device_type",
+            "update_available",
+            "uptime",
+            "version",
+        ):
+            assert key in sysinfo["data"][0]
 
         status, _, wlans = await asyncio.to_thread(
             _https_exchange,
@@ -646,6 +666,27 @@ async def test_unifi_https_proxy_wss_and_mesh_cascade() -> None:
             {"enabled": False},
         )
         assert status == 200 and wlans["data"][0]["enabled"] is False
+        status, _, all_wlans = await asyncio.to_thread(
+            _https_exchange,
+            "127.0.0.1",
+            https_port,
+            "GET",
+            "/proxy/network/api/s/default/rest/wlanconf",
+        )
+        assert status == 200 and len(all_wlans["data"]) >= 1
+        for key in (
+            "dtim_mode",
+            "dtim_na",
+            "dtim_ng",
+            "group_rekey",
+            "mac_filter_policy",
+            "schedule",
+            "usergroup_id",
+            "wlangroup_id",
+            "x_iapp_key",
+            "x_passphrase",
+        ):
+            assert key in all_wlans["data"][0]
 
         # Connect RFC 6455 WebSocket over TLS and receive live sta:sync event
         ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
@@ -690,6 +731,20 @@ async def test_unifi_https_proxy_wss_and_mesh_cascade() -> None:
         status, _, devs = await asyncio.to_thread(
             _https_exchange, "127.0.0.1", https_port, "GET", "/proxy/network/api/s/default/stat/device"
         )
+        for dev in devs["data"]:
+            for key in (
+                "version",
+                "considered_lost_at",
+                "device_id",
+                "mac",
+                "model",
+                "state",
+                "sys_stats",
+                "system-stats",
+                "uplink",
+            ):
+                assert key in dev
+            assert isinstance(dev["system-stats"], dict)
         states = {d["mac"]: d["state"] for d in devs["data"]}
         assert states["02:00:00:00:01:01"] == 0
         assert states["02:00:00:00:01:03"] == 0  # mesh child cascaded offline
@@ -988,5 +1043,239 @@ async def test_orchestrator_chaos_engines_ipam_preview_and_scenarios(tmp_path: P
         av_dev = orch._av_pack()._devices[av_ep["device_id"]]
         assert av_dev.state["active_zones"] == 0
         assert len(orch.ping_responder.active_ips) == 9
+    finally:
+        await orch.stop()
+
+
+@pytest.mark.asyncio
+async def test_credentials_multi_switch_topology_and_ws_proxy(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    from custom_components.ha_simulator_lab.websocket_api import ws_orchestrator_action
+    from simulators.orchestrator import OrchestratorServer
+
+    orch = OrchestratorServer(
+        host="127.0.0.1",
+        port=0,
+        network_mode="port_multiplex",
+        bind_host="127.0.0.1",
+        enabled_packs=["snmp", "unifi"],
+        persist_dir=str(tmp_path / "topo_state"),
+        manage_ping=False,
+    )
+    await orch.start()
+    try:
+        _, sw1 = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "snmp", "template_id": "managed_switch_24p", "name": "Core Switch"},
+        )
+        _, sw2 = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "snmp", "template_id": "managed_switch_8p", "name": "Office Switch"},
+        )
+        _, gw = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "snmp", "template_id": "network_gateway", "name": "Lab Gateway"},
+        )
+        await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/devices",
+            {"pack_id": "unifi", "template_id": "unifi_controller", "name": "Lab UniFi"},
+        )
+
+        # Credentials & unique bridge MACs exposed in SNMP endpoint state
+        for ep in (sw1, sw2, gw):
+            st = ep["state"]
+            assert st["community"] == "public"
+            assert st["v3_user"] == "simadmin"
+            assert st["v3_auth_protocol"] == "SHA"
+            assert st["v3_auth_key"] == "simauthpass123"
+            assert st["v3_priv_protocol"] == "AES"
+            assert st["v3_priv_key"] == "simprivpass123"
+            assert st["bridge_mac"].startswith("02:10:")
+        assert sw1["state"]["bridge_mac"] != sw2["state"]["bridge_mac"]
+
+        # Attach a device onto secondary switch port 3 with auto IPAM/MAC
+        status, att_res = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/topology/attach",
+            {"switch_id": sw2["device_id"], "if_index": 3, "name": "Office NAS", "vlan": 10},
+        )
+        assert status == 200 and att_res["ok"] is True
+        att = att_res["attachment"]
+        assert att["mac"].startswith("02:") and att["ip"].startswith("10.250.1.")
+        mib2 = orch._snmp_pack().get_mib(sw2["device_id"])
+        gw_mib = orch._snmp_pack().get_mib(gw["device_id"])
+        assert att["mac"] in mib2.get_port_macs(3)
+        assert gw_mib.get_arp_table().get(att["mac"]) == att["ip"]
+        assert att["ip"] in orch.ping_responder.active_ips
+
+        # Port down cascades & port up restores persisted attachment
+        await orch._snmp_pack().update_device(sw2["device_id"], {"port": {"if_index": 3, "oper_up": False}})
+        await orch.flush_coupling()
+        assert att["mac"] not in mib2.get_port_macs(3)
+        await orch._snmp_pack().update_device(sw2["device_id"], {"port": {"if_index": 3, "oper_up": True}})
+        await orch.flush_coupling()
+        assert att["mac"] in mib2.get_port_macs(3)
+
+        # Bind UniFi AP Main to secondary switch port 2
+        status, bind_res = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/topology/bind-ap",
+            {"ap_mac": "02:00:00:00:01:01", "switch_id": sw2["device_id"], "if_index": 2},
+        )
+        assert status == 200 and bind_res["ok"] is True
+        assert "02:00:00:00:01:01" in mib2.get_port_macs(2)
+
+        # Create & remove bidirectional LLDP + FDB switch uplink
+        status, link_res = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/topology/link-switches",
+            {
+                "device_a": sw1["device_id"],
+                "port_a": 24,
+                "device_b": sw2["device_id"],
+                "port_b": 8,
+            },
+        )
+        assert status == 200 and link_res["ok"] is True
+        mib1 = orch._snmp_pack().get_mib(sw1["device_id"])
+        assert mib1.get_lldp_neighbors()[24]["sys_name"] == "Office Switch"
+        assert mib2.get_lldp_neighbors()[8]["sys_name"] == "Core Switch"
+        assert sw2["state"]["bridge_mac"] in mib1.get_port_macs(24)
+        assert sw1["state"]["bridge_mac"] in mib2.get_port_macs(8)
+
+        # Detach device cleans FDB/ARP/ICMP
+        status, det_res = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/topology/detach",
+            {"mac": att["mac"]},
+        )
+        assert status == 200 and det_res["ok"] is True
+        assert att["mac"] not in mib2.get_port_macs(3)
+        assert att["mac"] not in gw_mib.get_arp_table()
+
+        # Unlink removes bidirectional LLDP & bridge FDB entries
+        status, unl_res = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/topology/unlink-switches",
+            {"id": link_res["link"]["id"]},
+        )
+        assert status == 200 and unl_res["ok"] is True
+        assert 24 not in mib1.get_lldp_neighbors()
+        assert 8 not in mib2.get_lldp_neighbors()
+
+        # Verify WS proxy accepts all 8 topology actions
+        hass = MagicMock()
+        hass.data = {"ha_simulator_lab": {"e1": {"virtual_manager": MagicMock(), "orchestrator_url": "http://127.0.0.1:8099"}}}
+        conn = MagicMock()
+        mock_req = AsyncMock(return_value=(200, {"ok": True}))
+        with patch("custom_components.ha_simulator_lab.websocket_api._async_orch_request", mock_req):
+            for idx, (act, route) in enumerate(
+                [
+                    ("topology_attach", "/api/topology/attach"),
+                    ("topology_detach", "/api/topology/detach"),
+                    ("topology_bind_ap", "/api/topology/bind-ap"),
+                    ("topology_link_switches", "/api/topology/link-switches"),
+                    ("topology_unlink_switches", "/api/topology/unlink-switches"),
+                    ("topology_auto_wire", "/api/topology/auto-wire"),
+                    ("topology_generate_wired", "/api/topology/generate-wired"),
+                    ("topology_clear_wired", "/api/topology/clear-wired"),
+                ],
+                start=1,
+            ):
+                await ws_orchestrator_action(
+                    hass,
+                    conn,
+                    {"id": idx, "type": "ha_simulator_lab/orchestrator_action", "action": act, "payload": {}},
+                )
+                assert mock_req.call_args.args[3] == route
+
+        # Standard MIB completeness: ipForwarding & unique per-switch ifPhysAddress
+        gw_fwd = gw_mib.get_live((1, 3, 6, 1, 2, 1, 4, 1, 0))
+        sw_fwd = mib1.get_live((1, 3, 6, 1, 2, 1, 4, 1, 0))
+        assert gw_fwd == ("2", 1)
+        assert sw_fwd == ("2", 2)
+        assert mib1.get_live((1, 3, 6, 1, 2, 1, 2, 2, 1, 6, 1)) != mib2.get_live(
+            (1, 3, 6, 1, 2, 1, 2, 2, 1, 6, 1)
+        )
+
+        # Auto-wire links primary switch <-> gateway & secondary switch <-> primary switch
+        status, aw_res = await asyncio.to_thread(
+            _http_exchange, "127.0.0.1", orch.port, "POST", "/api/topology/auto-wire", {}
+        )
+        assert status == 200 and aw_res["ok"] is True and len(aw_res["links"]) == 2
+        assert mib1.get_lldp_neighbors()[24]["sys_cap_hex"] == "2800"
+        assert mib1.get_lldp_neighbors()[23]["sys_cap_hex"] == "2000"
+        assert mib1.get_lldp_neighbors()[1]["sys_cap_hex"] == "3000"  # UniFi AP WLAN cap
+
+        # Standalone AP attachment sets LLDP WLAN AP bit (0x10 -> 3000)
+        status, sap_res = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/topology/attach",
+            {"switch_id": sw2["device_id"], "if_index": 2, "name": "Office Standalone AP", "kind": "ap"},
+        )
+        assert status == 200 and sap_res["ok"] is True
+        assert mib2.get_lldp_neighbors()[2]["sys_cap_hex"] == "3000"
+        assert mib2.get_lldp_neighbors()[2]["sys_name"] == "Office Standalone AP"
+
+        # Generate random non-WiFi wired devices (pure FDB/ARP/ICMP, NOT added to UniFi clients)
+        u_ctrl = orch._unifi_pack().get_controller_state()
+        unifi_clients_before = len(u_ctrl.data["clients"])
+        status, gen_res = await asyncio.to_thread(
+            _http_exchange,
+            "127.0.0.1",
+            orch.port,
+            "POST",
+            "/api/topology/generate-wired",
+            {"count": 4, "switch_id": "all", "vlan_mode": "mixed"},
+        )
+        assert status == 200 and gen_res["count"] == 4
+        assert len(u_ctrl.data["clients"]) == unifi_clients_before
+        for dev in gen_res["created"]:
+            t_mib = orch._snmp_pack().get_mib(dev["switch_id"])
+            assert dev["mac"] in t_mib.get_port_macs(dev["if_index"])
+            assert gw_mib.get_arp_table().get(dev["mac"]) == dev["ip"]
+            assert dev["ip"] in orch.ping_responder.active_ips
+
+        # Clear wired removes both random wired devices & standalone AP (and its LLDP entry)
+        status, clr_res = await asyncio.to_thread(
+            _http_exchange, "127.0.0.1", orch.port, "POST", "/api/topology/clear-wired", {}
+        )
+        assert status == 200 and clr_res["removed"] == 5
+        assert 2 not in mib2.get_lldp_neighbors()
     finally:
         await orch.stop()

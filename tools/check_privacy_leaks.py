@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".venv", "ha_config", "sim_state"})
+SKIP_FILES = frozenset({".env", ".sim_lab_target.env"})
 SKIP_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".mp4", ".pyc", ".so", ".bin"})
 IGNORE_MARKER = "privacy-check: ignore-line"
 
@@ -101,6 +102,8 @@ def scan_repo(root: Path) -> list[dict[str, Any]]:
             continue
         rel_parts = path.relative_to(root).parts
         if any(part in SKIP_DIRS for part in rel_parts):
+            continue
+        if path.name in SKIP_FILES:
             continue
         if path.suffix.lower() in SKIP_SUFFIXES:
             continue

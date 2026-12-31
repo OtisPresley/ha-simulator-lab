@@ -120,6 +120,27 @@ _DEFAULT_AP_SWITCH_PORTS: dict[str, tuple[str | None, int]] = {
     "02:00:00:00:01:02": (None, 2),
 }
 
+WIRED_DEVICE_CATALOG: tuple[tuple[str, int], ...] = (
+    ("Synology NAS", 10),
+    ("Office Laser Printer", 10),
+    ("Rack UPS", 10),
+    ("NVR Security Hub", 20),
+    ("Apple TV 4K", 10),
+    ("HomeLab Server", 10),
+    ("Workstation PC", 10),
+    ("PoE IP Camera Front", 20),
+    ("PoE IP Camera Back", 20),
+    ("VoIP Desk Phone", 10),
+    ("Gaming Console", 10),
+    ("Living Room Smart TV", 10),
+    ("Zigbee PoE Coordinator", 20),
+    ("Media Matrix Controller", 10),
+    ("Studio Mac Mini", 10),
+    ("Garage NVR", 20),
+    ("Proxmox Node", 10),
+    ("Solar Inverter Gateway", 20),
+)
+
 
 def _normalize_mac_clean(mac: str) -> str:
     return re.sub(r"[^0-9A-F]", "", str(mac).upper())
@@ -182,6 +203,8 @@ class OrchestratorServer:
         self._pending_coupling: set[asyncio.Task[Any]] = set()
         self._event_log: collections.deque[dict[str, Any]] = collections.deque(maxlen=50)
         self._ap_switch_ports: dict[str, tuple[str | None, int]] = dict(_DEFAULT_AP_SWITCH_PORTS)
+        self._switch_attachments: list[dict[str, Any]] = []
+        self._switch_links: list[dict[str, Any]] = []
         self._port_dropped_clients: dict[tuple[str, int], set[str]] = {}
 
         # Attach event-bus callbacks to SNMP & UniFi packs
@@ -284,11 +307,48 @@ class OrchestratorServer:
         except Exception as err:
             _LOGGER.warning("Could not save %s: %s", path, err)
 
+    def _load_topology_links(self) -> None:
+        path = self._engine_file("topology_links")
+        if path is None or not path.is_file():
+            return
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                return
+            ap_ports = saved.get("ap_switch_ports")
+            if isinstance(ap_ports, dict):
+                for ap_mac, binding in ap_ports.items():
+                    if isinstance(binding, (list, tuple)) and len(binding) == 2:
+                        sw_id = str(binding[0]) if binding[0] else None
+                        self._ap_switch_ports[str(ap_mac).strip().lower()] = (sw_id, int(binding[1]))
+            attachments = saved.get("switch_attachments")
+            if isinstance(attachments, list):
+                self._switch_attachments = [dict(a) for a in attachments if isinstance(a, dict)]
+            links = saved.get("switch_links")
+            if isinstance(links, list):
+                self._switch_links = [dict(lk) for lk in links if isinstance(lk, dict)]
+        except Exception as err:
+            _LOGGER.warning("Could not load %s: %s", path, err)
+
+    def _save_topology_links(self) -> None:
+        self._save_json_file(
+            "topology_links",
+            {
+                "ap_switch_ports": {
+                    mac: [sw_id, int(port_idx)]
+                    for mac, (sw_id, port_idx) in self._ap_switch_ports.items()
+                },
+                "switch_attachments": self._switch_attachments,
+                "switch_links": self._switch_links,
+            },
+        )
+
     def _load_engine_configs(self) -> None:
         self._load_json_into("auto_roam", self.auto_roam_config)
         self._load_json_into("auto_outage", self.auto_outage_config)
         self._load_json_into("telemetry_sim", self.telemetry_sim_config)
         self._load_json_into("port_stress", self.port_stress_config)
+        self._load_topology_links()
 
     def _save_state(self) -> None:
         path = self._state_file
@@ -552,6 +612,11 @@ class OrchestratorServer:
 
             if not effective_up:
                 if mib is not None:
+                    attached_macs = {
+                        str(a.get("mac") or "").lower()
+                        for a in self._switch_attachments
+                        if a.get("mac")
+                    }
                     non_ap_macs = {
                         m.lower() for m in mib.get_port_macs(int(if_index)) if m.lower() not in bound_set
                     }
@@ -565,8 +630,13 @@ class OrchestratorServer:
                     if wired_on_port:
                         self._port_dropped_clients[port_key] = wired_on_port
                         affected_clients.extend(sorted(wired_on_port))
-                    # Purge any non-UniFi learned MACs directly from this switch/gateway
-                    for orphan in non_ap_macs - known_client_macs:
+                    # Purge any non-UniFi, non-persisted-attachment, non-bridge MACs
+                    bridge_macs = {
+                        str(m.endpoint.state.get("bridge_mac") or "").lower()
+                        for m in (snmp.get_all_mibs().values() if snmp else ())
+                    }
+                    protected = known_client_macs | attached_macs | bridge_macs
+                    for orphan in non_ap_macs - protected:
                         for m in (snmp.get_all_mibs().values() if snmp else ()):
                             m.remove_fdb_only(orphan)
             else:
@@ -605,8 +675,576 @@ class OrchestratorServer:
             "reconcile": recon,
         }
 
+    def _is_switch_port_up(self, mib: Any, if_index: int) -> bool:
+        if mib is None or not mib.endpoint.online:
+            return False
+        oper = mib.store.get((1, 3, 6, 1, 2, 1, 2, 2, 1, 8, int(if_index)))
+        return oper is not None and int(oper[1]) == 1
+
+    def _get_switch_port_name(self, mib: Any, if_index: int) -> str:
+        pidx = int(if_index)
+        val = mib.store.get((1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1, pidx))
+        if val is None:
+            val = mib.store.get((1, 3, 6, 1, 2, 1, 2, 2, 1, 2, pidx))
+        return str(val[1]) if val is not None else f"Port {pidx}"
+
+    def _get_switch_sys_name(self, mib: Any) -> str:
+        return str(mib.endpoint.state.get("sys_name") or mib.endpoint.name)
+
+    def _get_switch_bridge_mac(self, mib: Any) -> str:
+        mac = str(mib.endpoint.state.get("bridge_mac") or "").strip().lower()
+        if mac:
+            return mac
+        raw = mib.store.get((1, 3, 6, 1, 2, 1, 17, 1, 1, 0))
+        if raw and isinstance(raw[1], str) and len(raw[1]) == 12:
+            return _format_mac_colon_lower(raw[1].upper())
+        return ""
+
+    def _normalize_mac_input(self, mac: str) -> str:
+        clean = _normalize_mac_clean(mac)
+        if len(clean) != 12:
+            raise ValueError(f"Invalid MAC address: {mac}")
+        return _format_mac_colon_lower(clean)
+
+    async def attach_device(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Attach a virtual wired device to any SNMP switch port with auto IPAM/MAC."""
+        snmp = self._snmp_pack()
+        if not snmp:
+            raise ValueError("SNMP pack is not running")
+        switch_id = str(payload.get("switch_id") or self._get_primary_snmp_switch_id() or "").strip()
+        if not switch_id or snmp.get_mib(switch_id) is None:
+            raise ValueError(f"Unknown SNMP switch: {switch_id}")
+        if_index = int(payload.get("if_index") or 1)
+        if if_index < 1:
+            raise ValueError("if_index must be >= 1")
+        vlan = int(payload.get("vlan") or 10)
+        name = str(payload.get("name") or "").strip() or f"Lab Device P{if_index}"
+
+        raw_mac = str(payload.get("mac") or "").strip()
+        raw_ip = str(payload.get("ip") or "").strip()
+        preview = self.preview_ipam(
+            {"pack_id": "unifi_client", "vlan": vlan, "is_guest": vlan == 20}
+        )
+        mac = self._normalize_mac_input(raw_mac) if raw_mac else str(preview["suggested_mac"]).lower()
+        ip = raw_ip or str(preview["suggested_host"] or "")
+        if not ip:
+            raise ValueError("No IP available in pool; specify an IP explicitly")
+
+        kind = str(payload.get("kind") or "wired").strip().lower()
+        if kind not in ("wired", "ap"):
+            kind = "wired"
+        rec = {
+            "id": str(payload.get("id") or f"att_{uuid.uuid4().hex[:8]}"),
+            "name": name,
+            "mac": mac,
+            "ip": ip,
+            "switch_id": switch_id,
+            "if_index": if_index,
+            "vlan": vlan,
+            "kind": kind,
+        }
+        self._switch_attachments = [
+            a for a in self._switch_attachments if str(a.get("mac") or "").lower() != mac
+        ]
+        self._switch_attachments.append(rec)
+
+        if kind == "wired" and payload.get("add_to_unifi", False):
+            unifi = self._unifi_pack()
+            ctrl = unifi.get_controller_state() if unifi else None
+            if ctrl is not None:
+                ctrl.apply_action(
+                    "add_client",
+                    {
+                        "name": name,
+                        "hostname": re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-") or f"lab-dev-{if_index}",
+                        "mac": mac,
+                        "ip": ip,
+                        "is_wired": True,
+                        "sw_id": switch_id,
+                        "sw_port": if_index,
+                        "vlan": vlan,
+                    },
+                    notify=False,
+                )
+
+        self._save_topology_links()
+        recon = await self.reconcile_topology()
+        self._record_event(
+            "topology_attach",
+            {"name": name, "mac": mac, "ip": ip, "kind": kind, "switch_id": switch_id, "if_index": if_index},
+        )
+        return {"ok": True, "attachment": rec, "reconcile": recon}
+
+    async def detach_device(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Detach a virtual wired device, standalone AP, or UniFi client from FDB/ARP/LLDP/ICMP."""
+        target_id = str(payload.get("id") or "").strip()
+        raw_mac = str(payload.get("mac") or "").strip()
+        target_mac = self._normalize_mac_input(raw_mac) if raw_mac else ""
+
+        matched_ip: str | None = None
+        removed_atts: list[dict[str, Any]] = []
+        remaining: list[dict[str, Any]] = []
+        for att in self._switch_attachments:
+            att_mac = str(att.get("mac") or "").lower()
+            if (target_mac and att_mac == target_mac) or (target_id and att.get("id") == target_id):
+                target_mac = att_mac or target_mac
+                matched_ip = str(att.get("ip") or "") or matched_ip
+                removed_atts.append(att)
+                continue
+            remaining.append(att)
+        self._switch_attachments = remaining
+
+        if not target_mac:
+            raise ValueError("Provide mac or id to detach")
+
+        unifi = self._unifi_pack()
+        if unifi:
+            for ctrl in unifi.get_all_controllers().values():
+                for c in ctrl.data.get("clients", []):
+                    if str(c.get("mac") or "").lower() == target_mac:
+                        matched_ip = matched_ip or str(c.get("ip") or "")
+                ctrl.apply_action("remove_client", {"mac": target_mac}, notify=False)
+
+        snmp = self._snmp_pack()
+        if snmp:
+            for att in removed_atts:
+                if att.get("kind") == "ap":
+                    mib = snmp.get_mib(str(att.get("switch_id") or ""))
+                    if mib is not None:
+                        mib.remove_lldp_neighbor(int(att.get("if_index") or 1))
+            for mib in snmp.get_all_mibs().values():
+                mib.remove_arp_fdb(mac=target_mac, ip=matched_ip)
+
+        self._save_topology_links()
+        recon = await self.reconcile_topology()
+        self._record_event("topology_detach", {"mac": target_mac})
+        return {"ok": True, "mac": target_mac, "reconcile": recon}
+
+    def _get_max_port_index(self, mib: Any) -> int:
+        ports = mib.get_ports_summary(max_ports=256)
+        if not ports:
+            return 1
+        return max(int(p["if_index"]) for p in ports)
+
+    def _get_busy_ports(self, switch_id: str) -> set[int]:
+        busy: set[int] = set()
+        for lk in self._switch_links:
+            if lk["device_a"] == switch_id:
+                busy.add(int(lk["port_a"]))
+            if lk["device_b"] == switch_id:
+                busy.add(int(lk["port_b"]))
+        primary_sw = self._get_primary_snmp_switch_id()
+        for sw_id, port_idx in self._ap_switch_ports.values():
+            if (sw_id or primary_sw) == switch_id:
+                busy.add(int(port_idx))
+        for att in self._switch_attachments:
+            if att.get("switch_id") == switch_id:
+                busy.add(int(att.get("if_index") or 1))
+        return busy
+
+    async def auto_wire_topology(self) -> dict[str, Any]:
+        """Auto-link switches <-> gateway on uplink ports and bind wired UniFi APs."""
+        snmp = self._snmp_pack()
+        if not snmp:
+            raise ValueError("SNMP pack is not running")
+        sw_ids = self._get_snmp_switch_ids()
+        gw_ids = self._get_snmp_gateway_ids()
+        if not sw_ids:
+            raise ValueError("No SNMP switches available to wire")
+
+        primary_sw = sw_ids[0]
+        primary_mib = snmp.get_mib(primary_sw)
+        if primary_mib is None:
+            raise ValueError("Primary SNMP switch MIB unavailable")
+        next_uplink = self._get_max_port_index(primary_mib)
+        uplink_ports_used: set[int] = set()
+
+        created_links: list[dict[str, Any]] = []
+        if gw_ids:
+            gw_id = gw_ids[0]
+            res = await self.link_switches(
+                {
+                    "device_a": primary_sw,
+                    "port_a": next_uplink,
+                    "device_b": gw_id,
+                    "port_b": 1,
+                }
+            )
+            created_links.append(res["link"])
+            uplink_ports_used.add(next_uplink)
+            next_uplink = max(1, next_uplink - 1)
+
+        for sec_sw in sw_ids[1:]:
+            sec_mib = snmp.get_mib(sec_sw)
+            if sec_mib is None:
+                continue
+            sec_uplink = self._get_max_port_index(sec_mib)
+            res = await self.link_switches(
+                {
+                    "device_a": primary_sw,
+                    "port_a": next_uplink,
+                    "device_b": sec_sw,
+                    "port_b": sec_uplink,
+                }
+            )
+            created_links.append(res["link"])
+            uplink_ports_used.add(next_uplink)
+            next_uplink = max(1, next_uplink - 1)
+
+        # Ensure wired UniFi APs sit on open low-numbered ports on the primary switch
+        unifi = self._unifi_pack()
+        ap_port = 1
+        if unifi:
+            for ctrl in unifi.get_all_controllers().values():
+                for ap in ctrl.get_devices():
+                    ap_mac = str(ap.get("mac") or "").lower()
+                    uplink = ap.get("uplink") or {}
+                    if not ap_mac or uplink.get("type") == "wireless":
+                        continue
+                    while ap_port in uplink_ports_used:
+                        ap_port += 1
+                    self._ap_switch_ports[ap_mac] = (primary_sw, ap_port)
+                    ap_port += 1
+
+        self._save_topology_links()
+        recon = await self.reconcile_topology()
+        self._record_event(
+            "topology_auto_wire",
+            {"links": len(created_links), "primary_switch": primary_sw},
+        )
+        return {
+            "ok": True,
+            "links": created_links,
+            "ap_bindings": {
+                mac: {"switch_id": sw_id or primary_sw, "if_index": int(pidx)}
+                for mac, (sw_id, pidx) in self._ap_switch_ports.items()
+            },
+            "reconcile": recon,
+        }
+
+    async def generate_random_wired_devices(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Populate random non-WiFi wired devices across SNMP switch ports (FDB/ARP/ICMP)."""
+        snmp = self._snmp_pack()
+        if not snmp:
+            raise ValueError("SNMP pack is not running")
+        sw_ids = self._get_snmp_switch_ids()
+        if not sw_ids:
+            raise ValueError("No SNMP switches available")
+
+        target_sw = str(payload.get("switch_id") or "all").strip()
+        if target_sw and target_sw.lower() != "all":
+            if target_sw not in sw_ids:
+                raise ValueError(f"Unknown SNMP switch: {target_sw}")
+            targets = [target_sw]
+        else:
+            targets = list(sw_ids)
+
+        count = max(1, min(24, int(payload.get("count") or 6)))
+        vlan_mode = str(payload.get("vlan_mode") or "mixed").strip().lower()
+        add_to_unifi = bool(payload.get("add_to_unifi", False))
+
+        existing_names = {str(a.get("name") or "").lower() for a in self._switch_attachments}
+        catalog = list(WIRED_DEVICE_CATALOG)
+        random.shuffle(catalog)
+        created: list[dict[str, Any]] = []
+
+        for idx in range(count):
+            sw_id = targets[idx % len(targets)]
+            mib = snmp.get_mib(sw_id)
+            if mib is None:
+                continue
+            ports = [int(p["if_index"]) for p in mib.get_ports_summary(max_ports=64)]
+            if not ports:
+                continue
+            uplink_ports = {
+                int(lk["port_a"]) if lk["device_a"] == sw_id else int(lk["port_b"])
+                for lk in self._switch_links
+                if lk["device_a"] == sw_id or lk["device_b"] == sw_id
+            }
+            busy = self._get_busy_ports(sw_id)
+            free_ports = [p for p in ports if p not in busy]
+            non_uplink = [p for p in ports if p not in uplink_ports]
+            chosen_port = free_ports[0] if free_ports else (random.choice(non_uplink) if non_uplink else ports[0])
+
+            base_name, default_vlan = catalog[idx % len(catalog)]
+            name = base_name
+            suffix = 2
+            while name.lower() in existing_names:
+                name = f"{base_name} #{suffix}"
+                suffix += 1
+            existing_names.add(name.lower())
+
+            if vlan_mode == "10":
+                vlan = 10
+            elif vlan_mode == "20":
+                vlan = 20
+            else:
+                vlan = default_vlan
+
+            res = await self.attach_device(
+                {
+                    "switch_id": sw_id,
+                    "if_index": chosen_port,
+                    "name": name,
+                    "vlan": vlan,
+                    "kind": "wired",
+                    "add_to_unifi": add_to_unifi,
+                }
+            )
+            created.append(res["attachment"])
+
+        return {
+            "ok": True,
+            "count": len(created),
+            "created": created,
+            "reconcile": await self.reconcile_topology(),
+        }
+
+    async def clear_wired_devices(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Remove persisted wired/standalone-AP switch attachments (all or by switch_id)."""
+        target_sw = str(payload.get("switch_id") or "").strip()
+        removed = 0
+        to_remove: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
+        for att in self._switch_attachments:
+            if not target_sw or target_sw.lower() == "all" or att.get("switch_id") == target_sw:
+                to_remove.append(att)
+            else:
+                kept.append(att)
+        self._switch_attachments = kept
+        snmp = self._snmp_pack()
+        unifi = self._unifi_pack()
+        for att in to_remove:
+            removed += 1
+            mac = str(att.get("mac") or "").lower()
+            ip = str(att.get("ip") or "") or None
+            if unifi and mac:
+                for ctrl in unifi.get_all_controllers().values():
+                    ctrl.apply_action("remove_client", {"mac": mac}, notify=False)
+            if snmp:
+                if att.get("kind") == "ap":
+                    mib = snmp.get_mib(str(att.get("switch_id") or ""))
+                    if mib is not None:
+                        mib.remove_lldp_neighbor(int(att.get("if_index") or 1))
+                for mib in snmp.get_all_mibs().values():
+                    mib.remove_arp_fdb(mac=mac or None, ip=ip)
+        self._save_topology_links()
+        recon = await self.reconcile_topology()
+        self._record_event("topology_clear_wired", {"removed": removed, "switch_id": target_sw or "all"})
+        return {"ok": True, "removed": removed, "reconcile": recon}
+
+    async def bind_ap_port(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Bind a UniFi AP MAC address to any SNMP switch and port index."""
+        snmp = self._snmp_pack()
+        if not snmp:
+            raise ValueError("SNMP pack is not running")
+        ap_mac = self._normalize_mac_input(str(payload.get("ap_mac") or ""))
+        switch_id = str(payload.get("switch_id") or "").strip()
+        if not switch_id or snmp.get_mib(switch_id) is None:
+            raise ValueError(f"Unknown SNMP switch: {switch_id}")
+        if_index = int(payload.get("if_index") or 1)
+        if if_index < 1:
+            raise ValueError("if_index must be >= 1")
+        self._ap_switch_ports[ap_mac] = (switch_id, if_index)
+        self._save_topology_links()
+        recon = await self.reconcile_topology()
+        self._record_event(
+            "topology_bind_ap",
+            {"ap_mac": ap_mac, "switch_id": switch_id, "if_index": if_index},
+        )
+        return {
+            "ok": True,
+            "ap_mac": ap_mac,
+            "switch_id": switch_id,
+            "if_index": if_index,
+            "reconcile": recon,
+        }
+
+    async def link_switches(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Create a bidirectional LLDP + FDB uplink between two SNMP switches/gateways."""
+        snmp = self._snmp_pack()
+        if not snmp:
+            raise ValueError("SNMP pack is not running")
+        dev_a = str(payload.get("device_a") or "").strip()
+        dev_b = str(payload.get("device_b") or "").strip()
+        port_a = int(payload.get("port_a") or 1)
+        port_b = int(payload.get("port_b") or 1)
+        if not dev_a or not dev_b or dev_a == dev_b:
+            raise ValueError("Select two distinct SNMP devices to link")
+        if snmp.get_mib(dev_a) is None or snmp.get_mib(dev_b) is None:
+            raise ValueError("Unknown SNMP device_id in link request")
+        if port_a < 1 or port_b < 1:
+            raise ValueError("Link ports must be >= 1")
+
+        # Clean up any displaced links using either port
+        kept: list[dict[str, Any]] = []
+        for lk in self._switch_links:
+            uses_a = (lk["device_a"] == dev_a and int(lk["port_a"]) == port_a) or (
+                lk["device_b"] == dev_a and int(lk["port_b"]) == port_a
+            )
+            uses_b = (lk["device_a"] == dev_b and int(lk["port_a"]) == port_b) or (
+                lk["device_b"] == dev_b and int(lk["port_b"]) == port_b
+            )
+            if uses_a or uses_b:
+                ma = snmp.get_mib(lk["device_a"])
+                mb = snmp.get_mib(lk["device_b"])
+                if ma:
+                    ma.remove_lldp_neighbor(int(lk["port_a"]))
+                    if mb:
+                        b_mac = self._get_switch_bridge_mac(mb)
+                        if b_mac:
+                            ma.remove_fdb_only(b_mac)
+                if mb:
+                    mb.remove_lldp_neighbor(int(lk["port_b"]))
+                    if ma:
+                        a_mac = self._get_switch_bridge_mac(ma)
+                        if a_mac:
+                            mb.remove_fdb_only(a_mac)
+                continue
+            kept.append(lk)
+
+        link = {
+            "id": str(payload.get("id") or f"lnk_{uuid.uuid4().hex[:8]}"),
+            "device_a": dev_a,
+            "port_a": port_a,
+            "device_b": dev_b,
+            "port_b": port_b,
+        }
+        kept.append(link)
+        self._switch_links = kept
+        self._save_topology_links()
+        recon = await self.reconcile_topology()
+        self._record_event("topology_link_switches", link)
+        return {"ok": True, "link": link, "reconcile": recon}
+
+    async def unlink_switches(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Remove a bidirectional LLDP + FDB uplink between two SNMP devices."""
+        link_id = str(payload.get("id") or "").strip()
+        dev_a = str(payload.get("device_a") or "").strip()
+        port_a = int(payload["port_a"]) if payload.get("port_a") is not None else None
+        snmp = self._snmp_pack()
+
+        removed: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
+        for lk in self._switch_links:
+            match_id = bool(link_id and lk.get("id") == link_id)
+            match_port = bool(
+                dev_a
+                and port_a is not None
+                and (
+                    (lk["device_a"] == dev_a and int(lk["port_a"]) == port_a)
+                    or (lk["device_b"] == dev_a and int(lk["port_b"]) == port_a)
+                )
+            )
+            if match_id or match_port:
+                removed.append(lk)
+                if snmp:
+                    ma = snmp.get_mib(lk["device_a"])
+                    mb = snmp.get_mib(lk["device_b"])
+                    if ma:
+                        ma.remove_lldp_neighbor(int(lk["port_a"]))
+                        if mb:
+                            b_mac = self._get_switch_bridge_mac(mb)
+                            if b_mac:
+                                ma.remove_fdb_only(b_mac)
+                    if mb:
+                        mb.remove_lldp_neighbor(int(lk["port_b"]))
+                        if ma:
+                            a_mac = self._get_switch_bridge_mac(ma)
+                            if a_mac:
+                                mb.remove_fdb_only(a_mac)
+                continue
+            kept.append(lk)
+
+        self._switch_links = kept
+        self._save_topology_links()
+        recon = await self.reconcile_topology()
+        self._record_event("topology_unlink_switches", {"removed_count": len(removed)})
+        return {"ok": True, "removed": removed, "reconcile": recon}
+
+    def get_topology_summary(self) -> dict[str, Any]:
+        """Return resolved topology metadata for the Studio UI."""
+        snmp = self._snmp_pack()
+        unifi = self._unifi_pack()
+        all_mibs = snmp.get_all_mibs() if snmp else {}
+        primary_sw = self._get_primary_snmp_switch_id()
+
+        mac_dir: dict[str, dict[str, Any]] = {}
+        for mib in all_mibs.values():
+            bmac = self._get_switch_bridge_mac(mib)
+            if bmac:
+                mac_dir[bmac] = {
+                    "name": self._get_switch_sys_name(mib),
+                    "ip": mib.endpoint.host,
+                    "kind": "switch",
+                    "detachable": False,
+                }
+
+        controllers = unifi.get_all_controllers() if unifi else {}
+        for ctrl in controllers.values():
+            for ap in ctrl.get_devices():
+                ap_mac = str(ap.get("mac") or "").lower()
+                if ap_mac:
+                    mac_dir[ap_mac] = {
+                        "name": str(ap.get("name") or ap_mac),
+                        "ip": str(ap.get("ip") or ""),
+                        "kind": "ap",
+                        "detachable": False,
+                    }
+            for cli in ctrl.get_all_users():
+                c_mac = str(cli.get("mac") or "").lower()
+                if c_mac:
+                    mac_dir[c_mac] = {
+                        "name": str(cli.get("name") or cli.get("hostname") or c_mac),
+                        "ip": str(cli.get("ip") or ""),
+                        "kind": "wired" if cli.get("is_wired") else "wireless",
+                        "detachable": True,
+                    }
+
+        attachments_out: list[dict[str, Any]] = []
+        for att in self._switch_attachments:
+            sw_id = str(att.get("switch_id") or "")
+            pidx = int(att.get("if_index") or 1)
+            mib = all_mibs.get(sw_id)
+            is_on = self._is_switch_port_up(mib, pidx) if mib else False
+            mac_l = str(att.get("mac") or "").lower()
+            attachments_out.append({**att, "online": is_on})
+            if mac_l:
+                mac_dir[mac_l] = {
+                    "name": str(att.get("name") or mac_l),
+                    "ip": str(att.get("ip") or ""),
+                    "kind": str(att.get("kind") or "wired"),
+                    "detachable": True,
+                }
+
+        ap_bindings = {
+            mac: {"switch_id": sw_id or primary_sw or "", "if_index": int(port_idx)}
+            for mac, (sw_id, port_idx) in self._ap_switch_ports.items()
+        }
+
+        links_out: list[dict[str, Any]] = []
+        for lk in self._switch_links:
+            ma = all_mibs.get(lk["device_a"])
+            mb = all_mibs.get(lk["device_b"])
+            links_out.append(
+                {
+                    **lk,
+                    "device_a_name": self._get_switch_sys_name(ma) if ma else lk["device_a"],
+                    "device_b_name": self._get_switch_sys_name(mb) if mb else lk["device_b"],
+                    "port_a_name": self._get_switch_port_name(ma, lk["port_a"]) if ma else f"P{lk['port_a']}",
+                    "port_b_name": self._get_switch_port_name(mb, lk["port_b"]) if mb else f"P{lk['port_b']}",
+                }
+            )
+
+        return {
+            "attachments": attachments_out,
+            "ap_bindings": ap_bindings,
+            "switch_links": links_out,
+            "mac_directory": mac_dir,
+        }
+
     async def reconcile_topology(self) -> dict[str, Any]:
-        """Reconcile UniFi AP/client state into SNMP ARP/FDB tables and PingResponderManager."""
+        """Reconcile UniFi AP/client state, switch attachments, and LLDP links into SNMP/ICMP."""
         async with self._sync_lock:
             self._in_reconcile = True
             try:
@@ -618,7 +1256,7 @@ class OrchestratorServer:
                 arp_target_ids = gw_ids if gw_ids else sw_ids[:1]
                 controllers = unifi.get_all_controllers() if unifi else {}
 
-                if not controllers:
+                if not all_mibs and not controllers:
                     return {
                         "ok": True,
                         "online_aps": 0,
@@ -627,6 +1265,18 @@ class OrchestratorServer:
                         "offline_clients": 0,
                         "ping": self.ping_responder.get_status(),
                     }
+
+                # Populate gateway ARP table with online SNMP switch management IP <-> bridge MAC
+                for sid in sw_ids:
+                    sw_mib = all_mibs.get(sid)
+                    if sw_mib is None or not sw_mib.endpoint.online:
+                        continue
+                    bmac = self._get_switch_bridge_mac(sw_mib)
+                    sw_ip = str(sw_mib.endpoint.host or "")
+                    if bmac and sw_ip and sw_ip not in ("0.0.0.0", "127.0.0.1"):
+                        for gid in gw_ids:
+                            if gid in all_mibs:
+                                all_mibs[gid].inject_arp_only(bmac, sw_ip, if_index=1)
 
                 down_port_macs: set[str] = set()
                 for mib in all_mibs.values():
@@ -650,11 +1300,24 @@ class OrchestratorServer:
                 offline_aps = 0
                 online_clients = 0
                 offline_clients = 0
+                seen_client_macs: set[str] = set()
+                att_by_mac = {
+                    str(a.get("mac") or "").lower(): a
+                    for a in self._switch_attachments
+                    if a.get("mac")
+                }
 
                 for ap in all_aps:
                     ap_mac = str(ap.get("mac") or "").lower()
                     ap_ip = str(ap.get("ip") or "")
+                    ap_name = str(ap.get("name") or ap_mac)
+                    ap_model = str(ap.get("model") or "WLAN AP")
                     is_on = int(ap.get("state", 0)) == 1
+                    # Clear stale LLDP entries for this AP across all switches before updating
+                    for mib in all_mibs.values():
+                        for l_port, nb in list(mib.get_lldp_neighbors().items()):
+                            if str(nb.get("chassis_mac") or "").lower() == ap_mac:
+                                mib.remove_lldp_neighbor(l_port)
                     if is_on:
                         online_aps += 1
                         if ap_ip:
@@ -670,6 +1333,18 @@ class OrchestratorServer:
                                     all_mibs[sid].remove_fdb_only(ap_mac)
                             if sw_id in all_mibs:
                                 all_mibs[sw_id].inject_fdb_only(ap_mac, port_idx, vlan=10)
+                                uplink = ap.get("uplink") or {}
+                                if uplink.get("type") != "wireless" and self._is_switch_port_up(
+                                    all_mibs[sw_id], port_idx
+                                ):
+                                    all_mibs[sw_id].set_lldp_neighbor(
+                                        port_idx,
+                                        ap_name,
+                                        ap_mac,
+                                        "eth0",
+                                        ap_model,
+                                        sys_cap_hex="3000",
+                                    )
                     else:
                         offline_aps += 1
                         for mib in all_mibs.values():
@@ -677,10 +1352,32 @@ class OrchestratorServer:
 
                 for cli in all_clients:
                     c_mac = str(cli.get("mac") or "").lower()
+                    seen_client_macs.add(c_mac)
                     c_ip = str(cli.get("ip") or "")
                     is_wired = bool(cli.get("is_wired", False))
-                    is_on = bool(cli.get("online", True)) and not (is_wired and c_mac in down_port_macs)
                     vlan = int(cli.get("vlan") or 10)
+                    resolved: tuple[str, int] | None
+                    if is_wired and cli.get("sw_port") is not None:
+                        target_sw = str(cli.get("sw_id") or "")
+                        if target_sw not in all_mibs:
+                            target_sw = self._get_primary_snmp_switch_id() or ""
+                        resolved = (target_sw, int(cli["sw_port"])) if target_sw else None
+                    elif c_mac in att_by_mac:
+                        att = att_by_mac[c_mac]
+                        resolved = (str(att["switch_id"]), int(att["if_index"]))
+                    else:
+                        resolved = self._resolve_ap_switch_port(cli.get("ap_mac"), aps_by_mac)
+
+                    port_up = True
+                    if (is_wired or c_mac in att_by_mac) and resolved:
+                        target_mib = all_mibs.get(resolved[0])
+                        port_up = self._is_switch_port_up(target_mib, resolved[1])
+
+                    is_on = (
+                        bool(cli.get("online", True))
+                        and port_up
+                        and not (is_wired and c_mac not in att_by_mac and c_mac in down_port_macs)
+                    )
                     if is_on:
                         online_clients += 1
                         if c_ip:
@@ -688,12 +1385,6 @@ class OrchestratorServer:
                         for gid in arp_target_ids:
                             if gid in all_mibs and c_ip:
                                 all_mibs[gid].inject_arp_only(c_mac, c_ip, if_index=1)
-                        resolved: tuple[str, int] | None
-                        if is_wired and cli.get("sw_port") is not None:
-                            primary = self._get_primary_snmp_switch_id()
-                            resolved = (primary, int(cli["sw_port"])) if primary else None
-                        else:
-                            resolved = self._resolve_ap_switch_port(cli.get("ap_mac"), aps_by_mac)
                         if resolved:
                             sw_id, port_idx = resolved
                             for sid in sw_ids:
@@ -705,6 +1396,81 @@ class OrchestratorServer:
                         offline_clients += 1
                         for mib in all_mibs.values():
                             mib.remove_arp_fdb(mac=c_mac, ip=c_ip or None)
+
+                # Reconcile standalone persisted switch attachments not already in UniFi clients
+                for att in self._switch_attachments:
+                    c_mac = str(att.get("mac") or "").lower()
+                    if not c_mac or c_mac in seen_client_macs:
+                        continue
+                    c_ip = str(att.get("ip") or "")
+                    sw_id = str(att.get("switch_id") or "")
+                    pidx = int(att.get("if_index") or 1)
+                    vlan = int(att.get("vlan") or 10)
+                    att_kind = str(att.get("kind") or "wired")
+                    target_mib = all_mibs.get(sw_id)
+                    if self._is_switch_port_up(target_mib, pidx):
+                        if att_kind == "ap":
+                            online_aps += 1
+                        else:
+                            online_clients += 1
+                        if c_ip:
+                            online_ips.add(c_ip)
+                        for sid in sw_ids:
+                            if sid in all_mibs:
+                                all_mibs[sid].remove_fdb_only(c_mac)
+                        if target_mib is not None:
+                            target_mib.inject_fdb_only(c_mac, pidx, vlan=vlan)
+                            if att_kind == "ap":
+                                target_mib.set_lldp_neighbor(
+                                    pidx,
+                                    str(att.get("name") or c_mac),
+                                    c_mac,
+                                    "eth0",
+                                    "Lab AP",
+                                    sys_cap_hex="3000",
+                                )
+                        for gid in arp_target_ids:
+                            if gid in all_mibs and c_ip:
+                                all_mibs[gid].inject_arp_only(c_mac, c_ip, if_index=1)
+                    else:
+                        if att_kind == "ap":
+                            offline_aps += 1
+                            if target_mib is not None:
+                                target_mib.remove_lldp_neighbor(pidx)
+                        else:
+                            offline_clients += 1
+                        for mib in all_mibs.values():
+                            mib.remove_arp_fdb(mac=c_mac, ip=c_ip or None)
+
+                # Reconcile bidirectional switch-to-switch / gateway LLDP + FDB links
+                for lk in self._switch_links:
+                    ma = all_mibs.get(lk["device_a"])
+                    mb = all_mibs.get(lk["device_b"])
+                    if ma is None or mb is None:
+                        continue
+                    pa, pb = int(lk["port_a"]), int(lk["port_b"])
+                    mac_a = self._get_switch_bridge_mac(ma)
+                    mac_b = self._get_switch_bridge_mac(mb)
+                    if self._is_switch_port_up(ma, pa) and self._is_switch_port_up(mb, pb):
+                        name_a = self._get_switch_sys_name(ma)
+                        name_b = self._get_switch_sys_name(mb)
+                        pname_a = self._get_switch_port_name(ma, pa)
+                        pname_b = self._get_switch_port_name(mb, pb)
+                        cap_a = "2800" if ma.endpoint.template_id == "network_gateway" else "2000"
+                        cap_b = "2800" if mb.endpoint.template_id == "network_gateway" else "2000"
+                        if mac_b:
+                            ma.set_lldp_neighbor(pa, name_b, mac_b, pname_b, pname_b, sys_cap_hex=cap_b)
+                            ma.inject_fdb_only(mac_b, pa, vlan=10)
+                        if mac_a:
+                            mb.set_lldp_neighbor(pb, name_a, mac_a, pname_a, pname_a, sys_cap_hex=cap_a)
+                            mb.inject_fdb_only(mac_a, pb, vlan=10)
+                    else:
+                        ma.remove_lldp_neighbor(pa)
+                        mb.remove_lldp_neighbor(pb)
+                        if mac_b:
+                            ma.remove_fdb_only(mac_b)
+                        if mac_a:
+                            mb.remove_fdb_only(mac_a)
 
                 ping_res = self.ping_responder.reconcile(online_ips)
                 return {
@@ -1202,6 +1968,11 @@ class OrchestratorServer:
                         used_ips.add(str(cli["ip"]))
                     if cli.get("mac"):
                         used_macs.add(_normalize_mac_clean(str(cli["mac"])))
+        for att in self._switch_attachments:
+            if att.get("ip"):
+                used_ips.add(str(att["ip"]))
+            if att.get("mac"):
+                used_macs.add(_normalize_mac_clean(str(att["mac"])))
         return used_ips, used_macs
 
     def preview_ipam(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1365,6 +2136,7 @@ class OrchestratorServer:
             "telemetry_sim": self.get_telemetry_sim_status(),
             "port_stress": self.get_port_stress_status(),
             "ping_responder": self.ping_responder.get_status(),
+            "topology": self.get_topology_summary(),
             "ipam": {
                 "allocated_count": len(used_ips),
                 "next_available_ips": next_previews,
@@ -1407,6 +2179,22 @@ class OrchestratorServer:
                 _send_json_response(writer, 200, await self.run_scenario(sc_id))
             elif method == "POST" and parts == ["api", "reconcile"]:
                 _send_json_response(writer, 200, await self.reconcile_topology())
+            elif method == "POST" and parts == ["api", "topology", "attach"]:
+                _send_json_response(writer, 200, await self.attach_device(payload))
+            elif method == "POST" and parts == ["api", "topology", "detach"]:
+                _send_json_response(writer, 200, await self.detach_device(payload))
+            elif method == "POST" and parts == ["api", "topology", "bind-ap"]:
+                _send_json_response(writer, 200, await self.bind_ap_port(payload))
+            elif method == "POST" and parts == ["api", "topology", "link-switches"]:
+                _send_json_response(writer, 200, await self.link_switches(payload))
+            elif method == "POST" and parts == ["api", "topology", "unlink-switches"]:
+                _send_json_response(writer, 200, await self.unlink_switches(payload))
+            elif method == "POST" and parts == ["api", "topology", "auto-wire"]:
+                _send_json_response(writer, 200, await self.auto_wire_topology())
+            elif method == "POST" and parts == ["api", "topology", "generate-wired"]:
+                _send_json_response(writer, 200, await self.generate_random_wired_devices(payload))
+            elif method == "POST" and parts == ["api", "topology", "clear-wired"]:
+                _send_json_response(writer, 200, await self.clear_wired_devices(payload))
             elif method == "GET" and parts == ["api", "auto-roam"]:
                 _send_json_response(writer, 200, self.get_auto_roam_status())
             elif method == "POST" and parts == ["api", "auto-roam"]:
